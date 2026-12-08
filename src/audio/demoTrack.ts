@@ -1,11 +1,12 @@
 /**
  * Pure-code procedural demo tracks rendered directly into stereo AudioBuffers:
- * 1. 'midnight-rnb' (Default): 96 BPM lush R&B / Indie-Pop groove with Rhodes 9th chords,
- *    vocal-register lead melody, deep sub-bass glide, rimshot pocket & chorus swell.
- * 2. 'neon-synthwave': 124 BPM electronic synthwave with 4-on-floor kick, rolling bass & drops.
+ * 1. 'icarus-ascent' (Default): 24s dramatic cinematic arc (dawn strings -> soaring climb ->
+ *    emotional zenith -> heartbreaking falling harp/piano outro).
+ * 2. 'midnight-rnb': 96 BPM lush R&B / Indie-Pop groove (pairs great with Winner Takes It All).
+ * 3. 'neon-synthwave': 124 BPM electronic synthwave.
  */
 
-export type DemoTrackId = 'midnight-rnb' | 'neon-synthwave';
+export type DemoTrackId = 'icarus-ascent' | 'midnight-rnb' | 'neon-synthwave';
 
 function midiToHz(midi: number): number {
   return 440 * Math.pow(2, (midi - 69) / 12);
@@ -15,6 +16,139 @@ function hashNoise(idx: number): number {
   let x = (idx * 374761393 + 668265263) | 0;
   x = (x ^ (x >> 13)) * 1274126177;
   return ((x ^ (x >> 16)) >>> 0) / 2147483648 - 1;
+}
+
+function synthesizeIcarusAscent(audioCtx: BaseAudioContext): AudioBuffer {
+  const sampleRate = audioCtx.sampleRate || 44100;
+  const duration = 24.0;
+  const length = Math.floor(duration * sampleRate);
+
+  const left = new Float32Array(length);
+  const right = new Float32Array(length);
+
+  // Cinematic D minor -> Bb -> C -> Am -> Dm dramatic progression
+  const roots = [38, 34, 36, 33, 38, 41, 36, 38]; // D2..
+  const chords = [
+    [50, 57, 60, 65], // Dm7
+    [46, 53, 57, 62], // Bbmaj7
+    [48, 55, 60, 64], // C
+    [45, 52, 57, 60], // Am
+    [50, 57, 62, 65], // Dm (climb)
+    [53, 57, 60, 69], // Fmaj7 (zenith)
+    [48, 55, 60, 64], // C (peak)
+    [50, 57, 60, 64], // Dm9 (fall/resolution)
+  ];
+  const heroTheme = [62, 65, 69, 67, 65, 64, 62, 60, 69, 72, 74, 72, 69, 67, 65, 62];
+
+  let lpL = 0;
+  let lpR = 0;
+
+  for (let i = 0; i < length; i++) {
+    const t = i / sampleRate;
+    const prog = t / duration; // 0..1
+
+    // 4 Cinematic Acts:
+    // 0..5.5s: Dawn setup
+    // 5.5..11.5s: Soaring ascent
+    // 11.5..17.5s: Sun climax zenith
+    // 17.5..24.0s: Falling harp/piano aftermath
+    const bar = Math.min(7, Math.floor((t / duration) * 8));
+    const chord = chords[bar];
+    const rootHz = midiToHz(roots[bar]);
+
+    const swell =
+      t < 5.5
+        ? 0.25 + (t / 5.5) * 0.28
+        : t < 11.5
+          ? 0.53 + ((t - 5.5) / 6.0) * 0.35
+          : t < 17.5
+            ? 0.95
+            : Math.max(0.18, 0.85 * (1 - (t - 17.5) / 6.5));
+
+    // 1. Lush Cinematic Strings Ensemble
+    let strL = 0;
+    let strR = 0;
+    for (let n = 0; n < chord.length; n++) {
+      const f = midiToHz(chord[n]);
+      const v1 = Math.sin(2 * Math.PI * f * 0.997 * t);
+      const v2 = Math.sin(2 * Math.PI * f * 1.003 * t);
+      const oct = Math.sin(2 * Math.PI * f * 2 * t) * (t > 10 && t < 18 ? 0.32 : 0.14);
+      if (n % 2 === 0) {
+        strL += v1 + oct;
+        strR += v2 + oct;
+      } else {
+        strL += v2 + oct;
+        strR += v1 + oct;
+      }
+    }
+    strL *= (0.14 + swell * 0.12) / 4;
+    strR *= (0.14 + swell * 0.12) / 4;
+
+    // 2. Deep Sub Cello / Bass Pedal
+    const bassSig =
+      (Math.sin(2 * Math.PI * rootHz * t) * 0.75 +
+        Math.sin(2 * Math.PI * rootHz * 2 * t) * 0.25) *
+      (0.12 + swell * 0.24);
+
+    // 3. Expressive Piano / Harp Arpeggio (strongest in intro & falling outro)
+    const arpStep = Math.floor(t * 4);
+    const arpFrac = (t * 4) % 1;
+    const arpIdx = t > 17.5 ? 3 - (arpStep % 4) : arpStep % 4; // Descending notes during fall!
+    const arpMidi = chord[arpIdx] + (t > 11.5 && t < 17.5 ? 12 : 0);
+    const arpHz = midiToHz(arpMidi);
+    const arpEnv = Math.exp(-arpFrac * 3.6) * Math.min(1, arpFrac * 24);
+    const arpSig =
+      (Math.sin(2 * Math.PI * arpHz * t) * 0.72 +
+        Math.sin(2 * Math.PI * arpHz * 2 * t) * 0.22) *
+      arpEnv *
+      (t > 17.5 ? 0.26 : 0.18);
+
+    // 4. Soaring Vocal-Register Melody (Ascent + Climax)
+    let melodySig = 0;
+    if (t >= 5.0 && t <= 19.0) {
+      const mStep = Math.floor((t - 5.0) * 1.333);
+      const mFrac = ((t - 5.0) * 1.333) % 1;
+      const mHz = midiToHz(heroTheme[mStep % heroTheme.length] + (t > 11.5 ? 12 : 0));
+      const vib = 1 + 0.004 * Math.sin(2 * Math.PI * 5.2 * t);
+      const mEnv = Math.sin(Math.PI * Math.min(1, mFrac * 1.04)) * (t > 11.5 && t < 17.5 ? 0.28 : 0.19);
+      melodySig =
+        (Math.sin(2 * Math.PI * mHz * vib * t) * 0.68 +
+          Math.sin(2 * Math.PI * mHz * 2 * vib * t) * 0.24) *
+        mEnv;
+    }
+
+    // 5. Taiko / Orchestral Tom Pulses during Ascent & Climax (sparse, dramatic)
+    let drumSig = 0;
+    if (t >= 6.0 && t <= 17.5) {
+      const pulseDur = 0.75;
+      const pTime = t % pulseDur;
+      if (pTime < 0.34) {
+        const phase = 2 * Math.PI * (45 * pTime + (85 / 22) * (1 - Math.exp(-pTime * 22)));
+        const body = Math.sin(phase) * Math.exp(-pTime * 9.5);
+        const air = hashNoise(i) * Math.exp(-pTime * 28) * 0.12;
+        drumSig = (body + air) * (t > 11.5 ? 0.44 : 0.26);
+      }
+    }
+
+    const fadeIn = Math.min(1, t / 0.6);
+    const fadeOut = Math.min(1, (duration - t) / 1.4);
+    const env = fadeIn * fadeOut;
+
+    const rawL = (strL + bassSig + arpSig * 1.08 + melodySig * 1.04 + drumSig) * env;
+    const rawR = (strR + bassSig + arpSig * 0.92 + melodySig * 0.96 + drumSig) * env;
+
+    const cutoff = 0.24 + swell * 0.46 + prog * 0.05;
+    lpL += (rawL - lpL) * cutoff;
+    lpR += (rawR - lpR) * cutoff;
+
+    left[i] = Math.tanh((lpL + rawL * 0.3) * 0.96);
+    right[i] = Math.tanh((lpR + rawR * 0.3) * 0.96);
+  }
+
+  const buffer = audioCtx.createBuffer(2, length, sampleRate);
+  buffer.copyToChannel(left, 0);
+  buffer.copyToChannel(right, 1);
+  return buffer;
 }
 
 function synthesizeMidnightRnb(audioCtx: BaseAudioContext): AudioBuffer {
@@ -29,12 +163,12 @@ function synthesizeMidnightRnb(audioCtx: BaseAudioContext): AudioBuffer {
   const left = new Float32Array(length);
   const right = new Float32Array(length);
 
-  const bassRoots = [41, 40, 38, 36]; // F2, E2, D2, C2
+  const bassRoots = [41, 40, 38, 36];
   const chords = [
-    [53, 57, 60, 64, 67], // Fmaj9
-    [52, 55, 59, 62, 67], // Em7(#11)
-    [50, 53, 57, 60, 64], // Dm9
-    [48, 52, 55, 59, 62], // Cmaj9
+    [53, 57, 60, 64, 67],
+    [52, 55, 59, 62, 67],
+    [50, 53, 57, 60, 64],
+    [48, 52, 55, 59, 62],
   ];
   const vocalMelody = [72, 74, 76, 74, 72, 69, 71, 72, 76, 79, 76, 74, 72, 69, 67, 69];
 
@@ -318,10 +452,13 @@ function synthesizeNeonSynthwave(audioCtx: BaseAudioContext): AudioBuffer {
 
 export function createDemoTrack(
   audioCtx: BaseAudioContext,
-  id: DemoTrackId = 'midnight-rnb',
+  id: DemoTrackId = 'icarus-ascent',
 ): AudioBuffer {
   if (id === 'neon-synthwave') {
     return synthesizeNeonSynthwave(audioCtx);
   }
-  return synthesizeMidnightRnb(audioCtx);
+  if (id === 'midnight-rnb') {
+    return synthesizeMidnightRnb(audioCtx);
+  }
+  return synthesizeIcarusAscent(audioCtx);
 }

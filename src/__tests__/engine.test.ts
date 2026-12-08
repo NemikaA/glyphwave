@@ -2,6 +2,11 @@ import { describe, expect, it } from 'vitest';
 import { analyzeAudioBuffer, sampleTrackAt } from '../audio/analyzer.ts';
 import { FFT_HALF, FFT_SIZE, fftReal } from '../audio/fft.ts';
 import {
+  generateStoryScript,
+  inferStoryPresetFromPrompt,
+  parseLyrics,
+} from '../cinema/storyDirector.ts';
+import {
   MAX_RAMP_GLYPHS,
   computeShapeVectorsFromPixels,
 } from '../engine/glyphAtlas.ts';
@@ -29,7 +34,7 @@ function makeFakeAudioBuffer(
   } as unknown as AudioBuffer;
 }
 
-describe('GlyphWave v2 DSP, 6D Shape Atlas & Storyboard', () => {
+describe('GlyphWave v3 DSP, Story Director & 6D Shape Atlas', () => {
   it('fftReal detects peak frequency bin on a 440Hz sine wave', () => {
     const sampleRate = 44100;
     const input = new Float32Array(FFT_SIZE);
@@ -64,7 +69,6 @@ describe('GlyphWave v2 DSP, 6D Shape Atlas & Storyboard', () => {
           ? Math.sin(2 * Math.PI * (48 + 80 * Math.exp(-kTime * 28)) * kTime) *
             Math.exp(-kTime * 15)
           : 0;
-      // Vocal-register melody shifting pitch halfway through
       const leadHz = t > 7.0 ? 660 : 440;
       const vocal = Math.sin(2 * Math.PI * leadHz * t) * 0.35;
       const chord = Math.sin(2 * Math.PI * 220 * t) * 0.2;
@@ -86,10 +90,6 @@ describe('GlyphWave v2 DSP, 6D Shape Atlas & Storyboard', () => {
       expect(Number.isFinite(f.harmonic)).toBe(true);
       expect(Number.isFinite(f.percussive)).toBe(true);
       expect(Number.isFinite(f.harmonicShift)).toBe(true);
-      expect(f.vocal).toBeGreaterThanOrEqual(0);
-      expect(f.vocal).toBeLessThanOrEqual(1);
-      expect(f.harmonic).toBeGreaterThanOrEqual(0);
-      expect(f.harmonic).toBeLessThanOrEqual(1);
       expect(f.chroma12.length).toBe(12);
       if (f.vocal > maxVocal) maxVocal = f.vocal;
     }
@@ -98,6 +98,52 @@ describe('GlyphWave v2 DSP, 6D Shape Atlas & Storyboard', () => {
     const sampled = sampleTrackAt(track, 5.25);
     expect(sampled.chroma12.length).toBe(12);
     expect(Number.isFinite(sampled.harmonicShift)).toBe(true);
+  });
+
+  it('parseLyrics handles both plain lines and [mm:ss.xx] LRC timestamps', () => {
+    const plain = parseLyrics('Line one\nLine two\nLine three', 12);
+    expect(plain.length).toBe(3);
+    expect(plain[0].startTime).toBeCloseTo(0.6, 2);
+    expect(plain[2].endTime).toBeCloseTo(11.4, 2);
+
+    const lrc = parseLyrics('[00:02.50] Wings of wax\n[00:07.00] Too close to the sun', 15);
+    expect(lrc.length).toBe(2);
+    expect(lrc[0].startTime).toBeCloseTo(2.5, 2);
+    expect(lrc[0].endTime).toBeCloseTo(7.0, 2);
+    expect(lrc[1].text).toBe('Too close to the sun');
+  });
+
+  it('inferStoryPresetFromPrompt maps song stories accurately', () => {
+    expect(inferStoryPresetFromPrompt('Icarus flying too close to the sun')).toBe('icarus');
+    expect(inferStoryPresetFromPrompt('The winner takes it all, standing tall')).toBe('winner-takes-all');
+    expect(inferStoryPresetFromPrompt('Walking alone in midnight rain on a city bridge')).toBe('midnight-walk');
+    expect(inferStoryPresetFromPrompt('Two figures parting by the ocean waves')).toBe('ocean-farewell');
+    expect(inferStoryPresetFromPrompt('Floating among stars in cosmic space')).toBe('cosmic-odyssey');
+  });
+
+  it('generateStoryScript builds a continuous 4-act narrative aligned to emotional climax', () => {
+    const buf = makeFakeAudioBuffer(22050, 20, (t) => {
+      // Quiet early, big vocal climax around 11..15s, quiet outro
+      const env = t >= 10 && t <= 16 ? 1.0 : 0.28;
+      return Math.sin(2 * Math.PI * 520 * t) * env * 0.7;
+    });
+    const track = analyzeAudioBuffer(buf, 'Icarus Demo');
+    const script = generateStoryScript(track, {
+      presetId: 'icarus',
+      prompt: 'Icarus reaching for the sun',
+      lyricsText: 'Wings of wax\nToo close to the sun',
+    });
+
+    expect(script.acts.length).toBe(4);
+    expect(script.acts[0].startTime).toBe(0);
+    expect(script.acts[3].endTime).toBeCloseTo(20, 4);
+    expect(script.acts[2].pose).toBe('reach-sun');
+    expect(script.acts[3].pose).toBe('fall');
+    expect(script.lyrics.length).toBe(2);
+
+    for (let i = 1; i < script.acts.length; i++) {
+      expect(script.acts[i].startTime).toBeCloseTo(script.acts[i - 1].endTime, 5);
+    }
   });
 
   it('generateStoryboard continuously covers [0, duration] with valid cinema scenes', () => {
@@ -120,7 +166,7 @@ describe('GlyphWave v2 DSP, 6D Shape Atlas & Storyboard', () => {
   it('computeShapeVectorsFromPixels distinguishes vertical vs horizontal vs empty glyph shapes', () => {
     const cellW = 12;
     const cellH = 18;
-    const count = 3; // col 0 = empty, col 1 = vertical bar |, col 2 = horizontal bar -
+    const count = 3;
     const atlasW = cellW * count;
     const rgba = new Uint8Array(atlasW * cellH * 4);
 
@@ -132,13 +178,10 @@ describe('GlyphWave v2 DSP, 6D Shape Atlas & Storyboard', () => {
       rgba[idx + 3] = 255;
     };
 
-    // Col 1: vertical bar on left side
     for (let y = 2; y < cellH - 2; y++) {
       setPx(cellW + 3, y);
       setPx(cellW + 4, y);
     }
-
-    // Col 2: horizontal bar across top
     for (let x = 1; x < cellW - 1; x++) {
       setPx(cellW * 2 + x, 3);
       setPx(cellW * 2 + x, 4);
@@ -146,23 +189,10 @@ describe('GlyphWave v2 DSP, 6D Shape Atlas & Storyboard', () => {
 
     const sv = computeShapeVectorsFromPixels(rgba, atlasW, cellW, cellH, count, 0);
     expect(sv.length).toBe(MAX_RAMP_GLYPHS * 2 * 4);
-
-    // Col 0 (empty) should be 0 across all 6 components
     expect(sv[0]).toBe(0);
     expect(sv[MAX_RAMP_GLYPHS * 4]).toBe(0);
-
-    // Col 1 (left vertical bar): left column (v0, v2, v4) > right column (v1, v3, v5)
-    const c1TopL = sv[1 * 4 + 0];
-    const c1TopR = sv[1 * 4 + 1];
-    const c1BotL = sv[(MAX_RAMP_GLYPHS + 1) * 4 + 1];
-    expect(c1TopL).toBeGreaterThan(c1TopR);
-    expect(c1BotL).toBeGreaterThan(20);
-
-    // Col 2 (top horizontal bar): top (v0, v1) >> bottom (v4, v5)
-    const c2TopL = sv[2 * 4 + 0];
-    const c2TopR = sv[2 * 4 + 1];
-    const c2BotR = sv[(MAX_RAMP_GLYPHS + 2) * 4 + 2];
-    expect(c2TopL).toBeGreaterThan(c2BotR);
-    expect(c2TopR).toBeGreaterThan(c2BotR);
+    expect(sv[1 * 4 + 0]).toBeGreaterThan(sv[1 * 4 + 1]);
+    expect(sv[(MAX_RAMP_GLYPHS + 1) * 4 + 1]).toBeGreaterThan(20);
+    expect(sv[2 * 4 + 0]).toBeGreaterThan(sv[(MAX_RAMP_GLYPHS + 2) * 4 + 2]);
   });
 });

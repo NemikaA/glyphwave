@@ -30,7 +30,7 @@ export interface PipelineRenderParams {
   frame: AudioFrame;
   sceneId: CinemaSceneId;
   prevSceneId?: CinemaSceneId | null;
-  transitionProgress?: number; // 0..1 when transitioning
+  transitionProgress?: number;
   transitionType?: TransitionType;
   themeId: ThemeId;
   charsetId: CharsetId;
@@ -46,6 +46,29 @@ export interface PipelineRenderParams {
   speed: number;
 }
 
+export interface ExternalCanvasRenderParams {
+  width: number;
+  height: number;
+  cols: number;
+  rows: number;
+  time: number;
+  frame: AudioFrame;
+  sourceCanvasA: HTMLCanvasElement;
+  sourceCanvasB?: HTMLCanvasElement | null;
+  transitionProgress?: number;
+  transitionType?: TransitionType;
+  themeId: ThemeId;
+  charsetId: CharsetId;
+  asciiMode: AsciiRenderMode;
+  contrast: number;
+  edgeDetail: number;
+  trails: number;
+  glow: number;
+  grain: number;
+  scanlines: boolean;
+  glitch: boolean;
+}
+
 const FULLSCREEN_VERT = `#version 300 es
 precision highp float;
 in vec2 aPos;
@@ -56,7 +79,23 @@ void main() {
 }
 `;
 
-// Pass 2: Blend transitioning scenes + TouchDesigner temporal feedback ping-pong
+// Converts external Three.js RGB render into pipeline's internal (lum, colorPos, edgeHint) FBO format
+const STORY_IMPORT_FRAG = `#version 300 es
+precision highp float;
+in vec2 vUv;
+out vec4 fragColor;
+
+uniform sampler2D uTex;
+
+void main() {
+  vec3 rgb = texture(uTex, vUv).rgb;
+  float lum = dot(rgb, vec3(0.299, 0.587, 0.114));
+  float colPos = clamp(lum * 0.78 + max(0.0, rgb.r - rgb.b) * 0.45, 0.0, 1.0);
+  float edgeHint = smoothstep(0.55, 0.96, lum);
+  fragColor = vec4(clamp(lum, 0.0, 1.0), colPos, edgeHint, 1.0);
+}
+`;
+
 const FEEDBACK_FRAG = `#version 300 es
 precision highp float;
 in vec2 vUv;
@@ -97,8 +136,7 @@ void main() {
     cur = mix(a, b, clamp(w, 0.0, 1.0));
   }
 
-  // Subtle inward zoom feedback (TouchDesigner style optical persistence)
-  vec2 fbUv = (vUv - 0.5) * (1.0 - 0.0055 * (0.4 + uEnergy + uKick * 0.6)) + 0.5;
+  vec2 fbUv = (vUv - 0.5) * (1.0 - 0.004 * (0.4 + uEnergy + uKick * 0.4)) + 0.5;
   vec4 prev = texture(uPrevFb, clamp(fbUv, 0.0, 1.0));
 
   float decay = clamp(uTrails, 0.0, 0.85);
@@ -110,7 +148,6 @@ void main() {
 }
 `;
 
-// Pass 3: Acerola Sobel Edge Glyphs + Alex Harri 6D Shape Vectors + Contrast Enhancement
 const ASCII_FRAG = `#version 300 es
 precision highp float;
 in vec2 vUv;
@@ -121,16 +158,16 @@ uniform sampler2D uAtlasTex;
 uniform sampler2D uShapeTex;
 uniform sampler2D uLutTex;
 
-uniform vec2 uGridSize;      // (cols, rows)
-uniform vec2 uSceneTexel;    // 1.0 / sceneRes
-uniform int uRampCount;      // active glyphs in row 1 (<= 32)
-uniform int uAsciiMode;      // 0=pro-edge-shape, 1=shape-6d, 2=classic-luma
-uniform float uContrast;     // exponentiation (e.g. 1.2..3.0)
-uniform float uEdgeDetail;   // 0..1 edge threshold control
-uniform int uIsLightMode;    // 0=dark ink studio, 1=risograph light paper
+uniform vec2 uGridSize;
+uniform vec2 uSceneTexel;
+uniform int uRampCount;
+uniform int uAsciiMode;
+uniform float uContrast;
+uniform float uEdgeDetail;
+uniform int uIsLightMode;
 uniform vec3 uBgColor;
 uniform vec3 uEdgeAccent;
-uniform float uGlitch;       // 0..1 chromatic / row tear
+uniform float uGlitch;
 uniform float uSnare;
 uniform float uTime;
 
@@ -157,12 +194,11 @@ void main() {
   vec2 cellId = floor(gridPos);
   vec2 cellLocal = fract(gridPos);
 
-  // Subtle transient row glitch tear on snares
   vec2 sampleCellId = cellId;
-  if (uGlitch > 0.5 && uSnare > 0.42) {
+  if (uGlitch > 0.5 && uSnare > 0.48) {
     float rowH = fract(sin(cellId.y * 91.7 + floor(uTime * 28.0) * 17.3) * 43758.5453);
-    if (rowH > 0.88) {
-      sampleCellId.x += floor((rowH - 0.92) * 32.0 * uSnare);
+    if (rowH > 0.90) {
+      sampleCellId.x += floor((rowH - 0.93) * 28.0 * uSnare);
     }
   }
 
@@ -175,8 +211,6 @@ void main() {
   float colorPos = centerSample.g;
   float sceneEdgeHint = centerSample.b;
 
-  // 1. Sample 6 staggered sub-regions inside cell (matching Alex Harri 6D shape vectors)
-  // Convert top-down template coords into bottom-up WebGL UVs via (1.0 - ny)
   vec2 s0 = vec2(0.28, 1.0 - 0.22);
   vec2 s1 = vec2(0.72, 1.0 - 0.16);
   vec2 s2 = vec2(0.28, 1.0 - 0.54);
@@ -191,12 +225,10 @@ void main() {
   float v4 = sampleLumAt(cellUvBase + cellUvSize * s4);
   float v5 = sampleLumAt(cellUvBase + cellUvSize * s5);
 
-  // Alex Harri contrast exponentiation to sharpen silhouettes & crush muddy midtones
   float expP = max(1.0, uContrast);
   float maxV = max(max(v0, v1), max(max(v2, v3), max(v4, v5)));
   float minV = min(min(v0, v1), min(min(v2, v3), min(v4, v5)));
 
-  // Normalize within high-contrast local boundaries before exponentiating
   float c0 = pow(clamp(v0, 0.0, 1.0), expP);
   float c1 = pow(clamp(v1, 0.0, 1.0), expP);
   float c2 = pow(clamp(v2, 0.0, 1.0), expP);
@@ -207,7 +239,6 @@ void main() {
   float avgC = (c0 + c1 + c2 + c3 + c4 + c5) / 6.0;
   float avgRaw = (v0 + v1 + v2 + v3 + v4 + v5 + centerLum) / 7.0;
 
-  // 2. Acerola Sobel 3x3 gradient for directional edge stroke detection
   vec2 stepUv = max(uSceneTexel * 2.0, cellUvSize * 0.45);
   float tl = sampleLumAt(cellCenterUv + vec2(-stepUv.x,  stepUv.y));
   float tc = sampleLumAt(cellCenterUv + vec2(      0.0,  stepUv.y));
@@ -230,16 +261,6 @@ void main() {
 
   if (useEdgeGlyph) {
     atlasRow = 0;
-    // Tangent direction is perpendicular to gradient (gx, gy).
-    // Note gy is top-minus-bottom (y-up screen space):
-    // - vertical edge (grad ~ horizontal, atan ~ 0 or PI) -> '|' (col 1)
-    // - horizontal edge (grad ~ vertical, atan ~ +/-PI/2) -> '-' (col 2)
-    // - '/' tangent (grad ~ (-1, +1) or (+1, -1)) -> '/' (col 3)
-    // - '\' tangent (grad ~ (+1, +1) or (-1, -1)) -> '\' (col 4)
-    float theta = atan(gy, gx);
-    float absTheta = abs(theta);
-    float sector = mod(absTheta + 0.392699, 3.14159265); // shift by PI/8
-
     if (abs(gx) > abs(gy) * 2.1) {
       atlasCol = 1; // '|'
     } else if (abs(gy) > abs(gx) * 2.1) {
@@ -247,15 +268,12 @@ void main() {
     } else if ((gx * gy) < 0.0) {
       atlasCol = 3; // '/'
     } else {
-      atlasCol = 4; // '\\'
+      atlasCol = 4; // '\'
     }
-    // Silence unused var if optimized
-    sector;
   } else if (uAsciiMode <= 1) {
-    // Alex Harri 6D Shape-Vector matching across active ramp
     atlasRow = 1;
     if (avgRaw < 0.025 && maxV < 0.05) {
-      atlasCol = 0; // empty space
+      atlasCol = 0;
     } else {
       float bestDist = 1e9;
       int bestIdx = 0;
@@ -266,8 +284,8 @@ void main() {
       for (int k = 0; k < 32; k++) {
         if (k >= uRampCount) break;
         float u = (float(k) + 0.5) / MAX_RAMP_F;
-        vec4 svA = texture(uShapeTex, vec2(u, 0.25)); // (v0, v1, v2, avg)
-        vec4 svB = texture(uShapeTex, vec2(u, 0.75)); // (v3, v4, v5, 0)
+        vec4 svA = texture(uShapeTex, vec2(u, 0.25));
+        vec4 svB = texture(uShapeTex, vec2(u, 0.75));
         vec3 dA = targetA - svA.rgb;
         vec3 dB = targetB - svB.rgb;
         float dist = dot(dA, dA) + dot(dB, dB);
@@ -279,15 +297,12 @@ void main() {
       atlasCol = bestIdx;
     }
   } else {
-    // Classic luminance ramp with subtle ordered dithering
     atlasRow = 1;
     float lumDith = clamp(pow(avgRaw, expP * 0.85) + bayer4(cellId) * 0.05, 0.0, 1.0);
     atlasCol = int(round(lumDith * float(max(1, uRampCount - 1))));
   }
 
-  // Sample glyph mask from atlas (UNPACK_FLIP_Y_WEBGL is false: row 0 is top [0..0.5], row 1 is bottom [0.5..1.0])
   vec2 cellTopDown = vec2(cellLocal.x, 1.0 - cellLocal.y);
-  // Small inset avoids bleeding from neighboring glyphs
   vec2 insetUv = clamp(cellTopDown, 0.02, 0.98);
   vec2 atlasUv = vec2(
     (float(atlasCol) + insetUv.x) / MAX_RAMP_F,
@@ -295,7 +310,6 @@ void main() {
   );
   float glyphAlpha = texture(uAtlasTex, atlasUv).a;
 
-  // Theme color lookup
   float lutU = clamp(colorPos * 0.72 + avgC * 0.28, 0.0, 1.0);
   vec3 glyphColor = texture(uLutTex, vec2(lutU, 0.5)).rgb;
 
@@ -303,7 +317,6 @@ void main() {
     glyphColor = mix(glyphColor, uEdgeAccent, 0.75);
   }
 
-  // Subtle brightness modulation by local energy so gradients feel organic
   float inkStrength = uIsLightMode == 1
     ? glyphAlpha * clamp(0.42 + avgRaw * 0.58 + (useEdgeGlyph ? 0.35 : 0.0), 0.0, 1.0)
     : glyphAlpha * clamp(0.32 + avgRaw * 0.78 + (useEdgeGlyph ? 0.42 : 0.0), 0.0, 1.0);
@@ -313,7 +326,6 @@ void main() {
 }
 `;
 
-// Pass 4a: Bright-pass + separable blur for phosphor bloom
 const BLUR_FRAG = `#version 300 es
 precision highp float;
 in vec2 vUv;
@@ -341,7 +353,6 @@ void main() {
 }
 `;
 
-// Pass 4b: Final composite with bloom, transient chromatic split, CRT scanlines, grain & vignette
 const COMPOSITE_FRAG = `#version 300 es
 precision highp float;
 in vec2 vUv;
@@ -366,38 +377,31 @@ float hash12(vec2 p) {
 }
 
 void main() {
-  // Subtle beat zoom pulse
-  vec2 uv = (vUv - 0.5) * (1.0 - uKick * 0.014) + 0.5;
-
+  vec2 uv = (vUv - 0.5) * (1.0 - uKick * 0.008) + 0.5;
   vec3 col = texture(uAsciiTex, uv).rgb;
 
-  // Beat chromatic split (shifted R/B channels on heavy transients)
-  if (uGlitch == 1 && (uKick > 0.45 || uSnare > 0.45)) {
-    float shift = (uKick * 2.5 + uSnare * 3.5) / max(1.0, uResolution.x);
+  if (uGlitch == 1 && (uKick > 0.52 || uSnare > 0.52)) {
+    float shift = (uKick * 2.0 + uSnare * 3.0) / max(1.0, uResolution.x);
     float r = texture(uAsciiTex, clamp(uv + vec2(shift, 0.0), 0.0, 1.0)).r;
     float b = texture(uAsciiTex, clamp(uv - vec2(shift, 0.0), 0.0, 1.0)).b;
     col = vec3(mix(col.r, r, 0.65), col.g, mix(col.b, b, 0.65));
   }
 
-  // Phosphor bloom (additive in dark mode)
   if (uIsLightMode == 0 && uGlow > 0.02) {
     vec3 bloom = texture(uBloomTex, uv).rgb;
-    col += bloom * (uGlow * (0.85 + uKick * 0.35));
+    col += bloom * (uGlow * (0.85 + uKick * 0.25));
   }
 
-  // Optional CRT scanlines
   if (uScanlines == 1) {
     float scan = 0.88 + 0.12 * sin(uv.y * uResolution.y * 1.57);
     col *= scan;
   }
 
-  // Subtle 35mm film / paper grain
   if (uGrain > 0.005) {
     float g = (hash12(uv * uResolution + fract(uTime * 19.3) * 100.0) - 0.5) * uGrain;
     col += g;
   }
 
-  // Soft studio vignette
   float dist = length((vUv - 0.5) * vec2(1.0, uResolution.y / max(1.0, uResolution.x)));
   float vig = 1.0 - smoothstep(0.38, 0.92, dist) * (uIsLightMode == 1 ? 0.14 : 0.36);
   col *= vig;
@@ -459,6 +463,7 @@ export class WebGLAsciiEngine {
   private vbo: WebGLBuffer;
 
   private scenePrograms = new Map<CinemaSceneId, WebGLProgram>();
+  private storyImportProg: WebGLProgram;
   private feedbackProg: WebGLProgram;
   private asciiProg: WebGLProgram;
   private blurProg: WebGLProgram;
@@ -476,6 +481,9 @@ export class WebGLAsciiEngine {
 
   private audioTex: WebGLTexture;
   private audioData = new Uint8Array(64 * 64);
+
+  private storyTexA: WebGLTexture;
+  private storyTexB: WebGLTexture;
 
   private atlasTex: WebGLTexture;
   private shapeTex: WebGLTexture;
@@ -506,7 +514,6 @@ export class WebGLAsciiEngine {
     }
     this.gl = gl;
 
-    // Fullscreen quad VAO
     const vao = gl.createVertexArray();
     const vbo = gl.createBuffer();
     if (!vao || !vbo) throw new Error('Failed to create quad buffers');
@@ -524,14 +531,15 @@ export class WebGLAsciiEngine {
     gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
     gl.bindVertexArray(null);
 
-    // Core pipeline programs
+    this.storyImportProg = createProgram(gl, FULLSCREEN_VERT, STORY_IMPORT_FRAG);
     this.feedbackProg = createProgram(gl, FULLSCREEN_VERT, FEEDBACK_FRAG);
     this.asciiProg = createProgram(gl, FULLSCREEN_VERT, ASCII_FRAG);
     this.blurProg = createProgram(gl, FULLSCREEN_VERT, BLUR_FRAG);
     this.compositeProg = createProgram(gl, FULLSCREEN_VERT, COMPOSITE_FRAG);
 
-    // Textures
     this.audioTex = this.createEmptyTex(64, 64, gl.R8, gl.RED, gl.LINEAR);
+    this.storyTexA = this.createEmptyTex(1, 1, gl.RGBA8, gl.RGBA, gl.LINEAR);
+    this.storyTexB = this.createEmptyTex(1, 1, gl.RGBA8, gl.RGBA, gl.LINEAR);
     this.atlasTex = this.createEmptyTex(1, 1, gl.RGBA8, gl.RGBA, gl.LINEAR);
     this.shapeTex = this.createEmptyTex(MAX_RAMP_GLYPHS, 2, gl.RGBA8, gl.RGBA, gl.NEAREST);
     this.lutTex = this.createEmptyTex(64, 1, gl.RGBA8, gl.RGBA, gl.LINEAR);
@@ -647,7 +655,6 @@ export class WebGLAsciiEngine {
 
   private uploadAudioHistory(track: AnalyzedTrack, time: number): void {
     const gl = this.gl;
-    // Populate 64 rows x 64 cols: row 0 = current time, row 63 = ~2.2s ago
     for (let row = 0; row < 64; row++) {
       const histTime = Math.max(0, time - row * 0.035);
       const hf = sampleTrackAt(track, histTime);
@@ -656,7 +663,6 @@ export class WebGLAsciiEngine {
         const v = Math.max(0, Math.min(255, Math.round(hf.spectrum32[k] * 255)));
         this.audioData[rowOffset + k] = v;
       }
-      // Cols 32..63 encode scalar features & chroma12
       this.audioData[rowOffset + 32] = Math.round(hf.energySmooth * 255);
       this.audioData[rowOffset + 33] = Math.round(hf.bass * 255);
       this.audioData[rowOffset + 34] = Math.round(hf.vocal * 255);
@@ -726,60 +732,53 @@ export class WebGLAsciiEngine {
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   }
 
-  public render(params: PipelineRenderParams): void {
-    if (this.disposed) return;
+  private importExternalCanvasPass(
+    sourceCanvas: HTMLCanvasElement,
+    uploadTex: WebGLTexture,
+    target: FboTarget,
+  ): void {
     const gl = this.gl;
-    const outW = Math.max(64, params.width & ~1);
-    const outH = Math.max(64, params.height & ~1);
+    gl.bindTexture(gl.TEXTURE_2D, uploadTex);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, sourceCanvas);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
 
-    if (this.canvas.width !== outW || this.canvas.height !== outH) {
-      this.canvas.width = outW;
-      this.canvas.height = outH;
-      this.fbValid = false;
-    }
+    gl.bindFramebuffer(gl.FRAMEBUFFER, target.fbo);
+    gl.viewport(0, 0, target.width, target.height);
+    gl.useProgram(this.storyImportProg);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, uploadTex);
+    gl.uniform1i(gl.getUniformLocation(this.storyImportProg, 'uTex'), 0);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  }
 
-    // Detect timeline seek / jump and reset feedback trails cleanly
-    if (
-      this.lastTimeRendered >= 0 &&
-      Math.abs(params.time - this.lastTimeRendered) > 0.35
-    ) {
-      this.fbValid = false;
-    }
-    this.lastTimeRendered = params.time;
-
-    // Scene renders at 3x cell resolution for crisp Sobel gradients & 6D sub-sampling
-    const sceneW = Math.max(160, Math.min(720, params.cols * 4));
-    const sceneH = Math.max(90, Math.min(720, params.rows * 6));
-
-    this.fboSceneA = this.ensureFbo(this.fboSceneA, sceneW, sceneH, gl.LINEAR);
-    this.fboSceneB = this.ensureFbo(this.fboSceneB, sceneW, sceneH, gl.LINEAR);
-    this.fboFb[0] = this.ensureFbo(this.fboFb[0], sceneW, sceneH, gl.LINEAR);
-    this.fboFb[1] = this.ensureFbo(this.fboFb[1], sceneW, sceneH, gl.LINEAR);
-    this.fboAscii = this.ensureFbo(this.fboAscii, outW, outH, gl.LINEAR);
-
-    const bloomW = Math.max(64, Math.floor(outW / 4));
-    const bloomH = Math.max(64, Math.floor(outH / 4));
-    this.fboBloomA = this.ensureFbo(this.fboBloomA, bloomW, bloomH, gl.LINEAR);
-    this.fboBloomB = this.ensureFbo(this.fboBloomB, bloomW, bloomH, gl.LINEAR);
-
-    const atlas = this.ensureAtlas(params.charsetId);
-    this.ensureThemeLut(params.themeId);
-    this.uploadAudioHistory(params.track, params.time);
-
-    gl.bindVertexArray(this.vao);
-
-    // Pass 1: Render primary (and transition-from) 3D scenes
-    const isTransitioning =
-      Boolean(params.prevSceneId) &&
-      params.prevSceneId !== params.sceneId &&
-      (params.transitionProgress ?? 1) < 0.999;
-
-    if (isTransitioning && params.prevSceneId) {
-      this.renderScenePass(params.prevSceneId, this.fboSceneA, params);
-      this.renderScenePass(params.sceneId, this.fboSceneB, params);
-    } else {
-      this.renderScenePass(params.sceneId, this.fboSceneA, params);
-    }
+  private runPostPasses(opts: {
+    outW: number;
+    outH: number;
+    sceneW: number;
+    sceneH: number;
+    cols: number;
+    rows: number;
+    time: number;
+    frame: AudioFrame;
+    isTransitioning: boolean;
+    transitionProgress: number;
+    transitionType: TransitionType;
+    themeId: ThemeId;
+    charsetId: CharsetId;
+    asciiMode: AsciiRenderMode;
+    contrast: number;
+    edgeDetail: number;
+    trails: number;
+    glow: number;
+    grain: number;
+    scanlines: boolean;
+    glitch: boolean;
+  }): void {
+    const gl = this.gl;
+    const atlas = this.ensureAtlas(opts.charsetId);
+    this.ensureThemeLut(opts.themeId);
 
     // Pass 2: Transition + TouchDesigner Temporal Feedback
     const writeIdx = 1 - this.fbReadIdx;
@@ -791,11 +790,11 @@ export class WebGLAsciiEngine {
     gl.useProgram(this.feedbackProg);
 
     gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, this.fboSceneA.tex);
+    gl.bindTexture(gl.TEXTURE_2D, this.fboSceneA!.tex);
     gl.uniform1i(gl.getUniformLocation(this.feedbackProg, 'uSceneA'), 0);
 
     gl.activeTexture(gl.TEXTURE1);
-    gl.bindTexture(gl.TEXTURE_2D, this.fboSceneB.tex);
+    gl.bindTexture(gl.TEXTURE_2D, this.fboSceneB!.tex);
     gl.uniform1i(gl.getUniformLocation(this.feedbackProg, 'uSceneB'), 1);
 
     gl.activeTexture(gl.TEXTURE2);
@@ -810,27 +809,27 @@ export class WebGLAsciiEngine {
     };
     gl.uniform1f(
       gl.getUniformLocation(this.feedbackProg, 'uMixB'),
-      isTransitioning ? params.transitionProgress ?? 0 : 0,
+      opts.isTransitioning ? opts.transitionProgress : 0,
     );
     gl.uniform1i(
       gl.getUniformLocation(this.feedbackProg, 'uTransType'),
-      tMap[params.transitionType ?? 'crossfade'],
+      tMap[opts.transitionType],
     );
     gl.uniform1f(
       gl.getUniformLocation(this.feedbackProg, 'uTrails'),
-      this.fbValid ? params.trails : 0,
+      this.fbValid ? opts.trails : 0,
     );
-    gl.uniform1f(gl.getUniformLocation(this.feedbackProg, 'uEnergy'), params.frame.energySmooth);
-    gl.uniform1f(gl.getUniformLocation(this.feedbackProg, 'uKick'), params.frame.kickStrength);
+    gl.uniform1f(gl.getUniformLocation(this.feedbackProg, 'uEnergy'), opts.frame.energySmooth);
+    gl.uniform1f(gl.getUniformLocation(this.feedbackProg, 'uKick'), opts.frame.kickStrength);
 
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     this.fbReadIdx = writeIdx;
     this.fbValid = true;
 
     // Pass 3: Acerola Edge + Alex Harri 6D Shape-Vector ASCII Shader
-    const theme = THEMES[params.themeId];
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboAscii.fbo);
-    gl.viewport(0, 0, this.fboAscii.width, this.fboAscii.height);
+    const theme = THEMES[opts.themeId];
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboAscii!.fbo);
+    gl.viewport(0, 0, this.fboAscii!.width, this.fboAscii!.height);
     gl.useProgram(this.asciiProg);
 
     gl.activeTexture(gl.TEXTURE0);
@@ -855,12 +854,12 @@ export class WebGLAsciiEngine {
       'classic-luma': 2,
     };
 
-    gl.uniform2f(gl.getUniformLocation(this.asciiProg, 'uGridSize'), params.cols, params.rows);
-    gl.uniform2f(gl.getUniformLocation(this.asciiProg, 'uSceneTexel'), 1 / sceneW, 1 / sceneH);
+    gl.uniform2f(gl.getUniformLocation(this.asciiProg, 'uGridSize'), opts.cols, opts.rows);
+    gl.uniform2f(gl.getUniformLocation(this.asciiProg, 'uSceneTexel'), 1 / opts.sceneW, 1 / opts.sceneH);
     gl.uniform1i(gl.getUniformLocation(this.asciiProg, 'uRampCount'), atlas.rampCount);
-    gl.uniform1i(gl.getUniformLocation(this.asciiProg, 'uAsciiMode'), modeMap[params.asciiMode]);
-    gl.uniform1f(gl.getUniformLocation(this.asciiProg, 'uContrast'), params.contrast);
-    gl.uniform1f(gl.getUniformLocation(this.asciiProg, 'uEdgeDetail'), params.edgeDetail);
+    gl.uniform1i(gl.getUniformLocation(this.asciiProg, 'uAsciiMode'), modeMap[opts.asciiMode]);
+    gl.uniform1f(gl.getUniformLocation(this.asciiProg, 'uContrast'), opts.contrast);
+    gl.uniform1f(gl.getUniformLocation(this.asciiProg, 'uEdgeDetail'), opts.edgeDetail);
     gl.uniform1i(gl.getUniformLocation(this.asciiProg, 'uIsLightMode'), theme.isLightMode ? 1 : 0);
     gl.uniform3f(
       gl.getUniformLocation(this.asciiProg, 'uBgColor'),
@@ -874,28 +873,30 @@ export class WebGLAsciiEngine {
       theme.edgeAccentRgb[1] / 255,
       theme.edgeAccentRgb[2] / 255,
     );
-    gl.uniform1f(gl.getUniformLocation(this.asciiProg, 'uGlitch'), params.glitch ? 1 : 0);
-    gl.uniform1f(gl.getUniformLocation(this.asciiProg, 'uSnare'), params.frame.snareStrength);
-    gl.uniform1f(gl.getUniformLocation(this.asciiProg, 'uTime'), params.time);
+    gl.uniform1f(gl.getUniformLocation(this.asciiProg, 'uGlitch'), opts.glitch ? 1 : 0);
+    gl.uniform1f(gl.getUniformLocation(this.asciiProg, 'uSnare'), opts.frame.snareStrength);
+    gl.uniform1f(gl.getUniformLocation(this.asciiProg, 'uTime'), opts.time);
 
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
-    // Pass 4a: Downscaled 2-pass Bloom (skip in light paper mode or zero glow)
-    if (!theme.isLightMode && params.glow > 0.02) {
-      gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboBloomA.fbo);
-      gl.viewport(0, 0, this.fboBloomA.width, this.fboBloomA.height);
+    // Pass 4a: Downscaled 2-pass Bloom
+    const bloomW = this.fboBloomA!.width;
+    const bloomH = this.fboBloomA!.height;
+    if (!theme.isLightMode && opts.glow > 0.02) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboBloomA!.fbo);
+      gl.viewport(0, 0, bloomW, bloomH);
       gl.useProgram(this.blurProg);
       gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, this.fboAscii.tex);
+      gl.bindTexture(gl.TEXTURE_2D, this.fboAscii!.tex);
       gl.uniform1i(gl.getUniformLocation(this.blurProg, 'uTex'), 0);
       gl.uniform2f(gl.getUniformLocation(this.blurProg, 'uDir'), 1 / bloomW, 0);
       gl.uniform1f(gl.getUniformLocation(this.blurProg, 'uThreshold'), 0.25);
       gl.uniform1i(gl.getUniformLocation(this.blurProg, 'uExtract'), 1);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
-      gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboBloomB.fbo);
-      gl.viewport(0, 0, this.fboBloomB.width, this.fboBloomB.height);
-      gl.bindTexture(gl.TEXTURE_2D, this.fboBloomA.tex);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboBloomB!.fbo);
+      gl.viewport(0, 0, bloomW, bloomH);
+      gl.bindTexture(gl.TEXTURE_2D, this.fboBloomA!.tex);
       gl.uniform2f(gl.getUniformLocation(this.blurProg, 'uDir'), 0, 1 / bloomH);
       gl.uniform1i(gl.getUniformLocation(this.blurProg, 'uExtract'), 0);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
@@ -903,34 +904,170 @@ export class WebGLAsciiEngine {
 
     // Pass 4b: Final Screen Composite
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    gl.viewport(0, 0, outW, outH);
+    gl.viewport(0, 0, opts.outW, opts.outH);
     gl.useProgram(this.compositeProg);
 
     gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, this.fboAscii.tex);
+    gl.bindTexture(gl.TEXTURE_2D, this.fboAscii!.tex);
     gl.uniform1i(gl.getUniformLocation(this.compositeProg, 'uAsciiTex'), 0);
 
     gl.activeTexture(gl.TEXTURE1);
-    gl.bindTexture(gl.TEXTURE_2D, this.fboBloomB.tex);
+    gl.bindTexture(gl.TEXTURE_2D, this.fboBloomB!.tex);
     gl.uniform1i(gl.getUniformLocation(this.compositeProg, 'uBloomTex'), 1);
 
-    gl.uniform2f(gl.getUniformLocation(this.compositeProg, 'uResolution'), outW, outH);
-    gl.uniform1f(gl.getUniformLocation(this.compositeProg, 'uGlow'), params.glow);
-    gl.uniform1f(gl.getUniformLocation(this.compositeProg, 'uGrain'), params.grain);
-    gl.uniform1i(gl.getUniformLocation(this.compositeProg, 'uScanlines'), params.scanlines ? 1 : 0);
-    gl.uniform1i(gl.getUniformLocation(this.compositeProg, 'uGlitch'), params.glitch ? 1 : 0);
+    gl.uniform2f(gl.getUniformLocation(this.compositeProg, 'uResolution'), opts.outW, opts.outH);
+    gl.uniform1f(gl.getUniformLocation(this.compositeProg, 'uGlow'), opts.glow);
+    gl.uniform1f(gl.getUniformLocation(this.compositeProg, 'uGrain'), opts.grain);
+    gl.uniform1i(gl.getUniformLocation(this.compositeProg, 'uScanlines'), opts.scanlines ? 1 : 0);
+    gl.uniform1i(gl.getUniformLocation(this.compositeProg, 'uGlitch'), opts.glitch ? 1 : 0);
     gl.uniform1i(gl.getUniformLocation(this.compositeProg, 'uIsLightMode'), theme.isLightMode ? 1 : 0);
-    gl.uniform1f(gl.getUniformLocation(this.compositeProg, 'uKick'), params.frame.kickStrength);
-    gl.uniform1f(gl.getUniformLocation(this.compositeProg, 'uSnare'), params.frame.snareStrength);
-    gl.uniform1f(gl.getUniformLocation(this.compositeProg, 'uTime'), params.time);
+    gl.uniform1f(gl.getUniformLocation(this.compositeProg, 'uKick'), opts.frame.kickStrength);
+    gl.uniform1f(gl.getUniformLocation(this.compositeProg, 'uSnare'), opts.frame.snareStrength);
+    gl.uniform1f(gl.getUniformLocation(this.compositeProg, 'uTime'), opts.time);
 
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     gl.bindVertexArray(null);
   }
 
+  private ensureTargets(width: number, height: number, cols: number, rows: number) {
+    const gl = this.gl;
+    const outW = Math.max(64, width & ~1);
+    const outH = Math.max(64, height & ~1);
+
+    if (this.canvas.width !== outW || this.canvas.height !== outH) {
+      this.canvas.width = outW;
+      this.canvas.height = outH;
+      this.fbValid = false;
+    }
+
+    const sceneW = Math.max(160, Math.min(720, cols * 4));
+    const sceneH = Math.max(90, Math.min(720, rows * 6));
+
+    this.fboSceneA = this.ensureFbo(this.fboSceneA, sceneW, sceneH, gl.LINEAR);
+    this.fboSceneB = this.ensureFbo(this.fboSceneB, sceneW, sceneH, gl.LINEAR);
+    this.fboFb[0] = this.ensureFbo(this.fboFb[0], sceneW, sceneH, gl.LINEAR);
+    this.fboFb[1] = this.ensureFbo(this.fboFb[1], sceneW, sceneH, gl.LINEAR);
+    this.fboAscii = this.ensureFbo(this.fboAscii, outW, outH, gl.LINEAR);
+
+    const bloomW = Math.max(64, Math.floor(outW / 4));
+    const bloomH = Math.max(64, Math.floor(outH / 4));
+    this.fboBloomA = this.ensureFbo(this.fboBloomA, bloomW, bloomH, gl.LINEAR);
+    this.fboBloomB = this.ensureFbo(this.fboBloomB, bloomW, bloomH, gl.LINEAR);
+
+    return { outW, outH, sceneW, sceneH };
+  }
+
+  public render(params: PipelineRenderParams): void {
+    if (this.disposed) return;
+    const gl = this.gl;
+    const { outW, outH, sceneW, sceneH } = this.ensureTargets(
+      params.width,
+      params.height,
+      params.cols,
+      params.rows,
+    );
+
+    if (this.lastTimeRendered >= 0 && Math.abs(params.time - this.lastTimeRendered) > 0.35) {
+      this.fbValid = false;
+    }
+    this.lastTimeRendered = params.time;
+
+    this.uploadAudioHistory(params.track, params.time);
+    gl.bindVertexArray(this.vao);
+
+    const isTransitioning =
+      Boolean(params.prevSceneId) &&
+      params.prevSceneId !== params.sceneId &&
+      (params.transitionProgress ?? 1) < 0.999;
+
+    if (isTransitioning && params.prevSceneId) {
+      this.renderScenePass(params.prevSceneId, this.fboSceneA!, params);
+      this.renderScenePass(params.sceneId, this.fboSceneB!, params);
+    } else {
+      this.renderScenePass(params.sceneId, this.fboSceneA!, params);
+    }
+
+    this.runPostPasses({
+      outW,
+      outH,
+      sceneW,
+      sceneH,
+      cols: params.cols,
+      rows: params.rows,
+      time: params.time,
+      frame: params.frame,
+      isTransitioning,
+      transitionProgress: params.transitionProgress ?? 1,
+      transitionType: params.transitionType ?? 'crossfade',
+      themeId: params.themeId,
+      charsetId: params.charsetId,
+      asciiMode: params.asciiMode,
+      contrast: params.contrast,
+      edgeDetail: params.edgeDetail,
+      trails: params.trails,
+      glow: params.glow,
+      grain: params.grain,
+      scanlines: params.scanlines,
+      glitch: params.glitch,
+    });
+  }
+
+  public renderFromExternalCanvas(params: ExternalCanvasRenderParams): void {
+    if (this.disposed) return;
+    const gl = this.gl;
+    const { outW, outH, sceneW, sceneH } = this.ensureTargets(
+      params.width,
+      params.height,
+      params.cols,
+      params.rows,
+    );
+
+    if (this.lastTimeRendered >= 0 && Math.abs(params.time - this.lastTimeRendered) > 0.35) {
+      this.fbValid = false;
+    }
+    this.lastTimeRendered = params.time;
+
+    gl.bindVertexArray(this.vao);
+
+    const isTransitioning =
+      Boolean(params.sourceCanvasB) && (params.transitionProgress ?? 1) < 0.999;
+
+    if (isTransitioning && params.sourceCanvasB) {
+      this.importExternalCanvasPass(params.sourceCanvasA, this.storyTexA, this.fboSceneA!);
+      this.importExternalCanvasPass(params.sourceCanvasB, this.storyTexB, this.fboSceneB!);
+    } else {
+      this.importExternalCanvasPass(params.sourceCanvasA, this.storyTexA, this.fboSceneA!);
+    }
+
+    this.runPostPasses({
+      outW,
+      outH,
+      sceneW,
+      sceneH,
+      cols: params.cols,
+      rows: params.rows,
+      time: params.time,
+      frame: params.frame,
+      isTransitioning,
+      transitionProgress: params.transitionProgress ?? 1,
+      transitionType: params.transitionType ?? 'crossfade',
+      themeId: params.themeId,
+      charsetId: params.charsetId,
+      asciiMode: params.asciiMode,
+      contrast: params.contrast,
+      edgeDetail: params.edgeDetail,
+      trails: params.trails,
+      glow: params.glow,
+      grain: params.grain,
+      scanlines: params.scanlines,
+      glitch: params.glitch,
+    });
+  }
+
   /**
-   * Draws the WebGL2 render onto a target 2D canvas and optionally overlays
-   * a refined Swiss Editorial Reel frame (hairline border + crisp track info).
+   * Draws WebGL2 output onto target 2D canvas and optionally overlays:
+   * - Swiss Editorial hairline frame + track title + scene/act tag
+   * - Cinematic bottom-center lyrics or story subtitle
    */
   public drawCompositeTo2D(
     targetCtx: CanvasRenderingContext2D,
@@ -944,27 +1081,58 @@ export class WebGLAsciiEngine {
       mood: string;
       sceneName: string;
       progress01: number;
+      subtitle?: string | null;
     },
   ): void {
     targetCtx.drawImage(this.canvas, 0, 0, width, height);
 
-    if (!opts.showHud) return;
-
     const theme = THEMES[opts.themeId];
     const [ar, ag, ab] = theme.accentRgb;
     const pad = Math.max(14, Math.round(Math.min(width, height) * 0.026));
+
+    // Bottom-center Story / Lyric Subtitle
+    if (opts.subtitle && opts.subtitle.trim().length > 0) {
+      targetCtx.save();
+      const subSize = Math.max(12, Math.round(Math.min(width, height) * 0.025));
+      targetCtx.font = `600 ${subSize}px "Inter", system-ui, sans-serif`;
+      targetCtx.textAlign = 'center';
+      targetCtx.textBaseline = 'bottom';
+
+      const maxSubW = Math.max(120, width - pad * 4);
+      let text = opts.subtitle.trim();
+      while (text.length > 10 && targetCtx.measureText(text).width > maxSubW) {
+        text = `${text.slice(0, -4)}…`;
+      }
+
+      const subY = height - pad - (opts.showHud ? Math.max(24, Math.round(subSize * 1.4)) : 10);
+      const tw = targetCtx.measureText(text).width;
+      const boxW = tw + 24;
+      const boxH = subSize + 14;
+
+      targetCtx.fillStyle = theme.isLightMode
+        ? 'rgba(243, 239, 230, 0.85)'
+        : 'rgba(4, 6, 12, 0.72)';
+      targetCtx.fillRect(width * 0.5 - boxW * 0.5, subY - boxH + 4, boxW, boxH);
+
+      targetCtx.fillStyle = theme.isLightMode
+        ? 'rgba(18, 18, 22, 0.94)'
+        : 'rgba(248, 250, 252, 0.96)';
+      targetCtx.fillText(text, width * 0.5, subY - 3);
+      targetCtx.restore();
+    }
+
+    if (!opts.showHud) return;
+
     const fontSize = Math.max(10, Math.round(Math.min(width, height) * 0.019));
 
     targetCtx.save();
 
-    // Subtle editorial hairline inset frame
     targetCtx.strokeStyle = theme.isLightMode
       ? 'rgba(18, 18, 22, 0.24)'
       : `rgba(${ar}, ${ag}, ${ab}, 0.22)`;
     targetCtx.lineWidth = 1;
     targetCtx.strokeRect(pad, pad, width - pad * 2, height - pad * 2);
 
-    // Top-left track metadata & bottom-right scene + progress hairline
     targetCtx.font = `600 ${fontSize}px "JetBrains Mono", Consolas, monospace`;
     targetCtx.textBaseline = 'top';
     const textColor = theme.isLightMode
@@ -989,7 +1157,6 @@ export class WebGLAsciiEngine {
     targetCtx.fillStyle = mutedColor;
     targetCtx.fillText(opts.sceneName.toUpperCase(), pad + 10, height - pad - 10);
 
-    // Minimal playback hairline bar along bottom frame edge
     const barW = width - pad * 2;
     targetCtx.fillStyle = textColor;
     targetCtx.fillRect(pad, height - pad - 2, barW * Math.max(0, Math.min(1, opts.progress01)), 2);
@@ -1007,6 +1174,7 @@ export class WebGLAsciiEngine {
     }
     this.scenePrograms.clear();
 
+    gl.deleteProgram(this.storyImportProg);
     gl.deleteProgram(this.feedbackProg);
     gl.deleteProgram(this.asciiProg);
     gl.deleteProgram(this.blurProg);
@@ -1029,6 +1197,8 @@ export class WebGLAsciiEngine {
     }
 
     gl.deleteTexture(this.audioTex);
+    gl.deleteTexture(this.storyTexA);
+    gl.deleteTexture(this.storyTexB);
     gl.deleteTexture(this.atlasTex);
     gl.deleteTexture(this.shapeTex);
     gl.deleteTexture(this.lutTex);

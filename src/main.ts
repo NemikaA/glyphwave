@@ -1,8 +1,15 @@
-import { analyzeAudioBuffer, sampleTrackAt } from './audio/analyzer.ts';
+import { analyzeAudioBuffer } from './audio/analyzer.ts';
 import { createDemoTrack, type DemoTrackId } from './audio/demoTrack.ts';
 import type { AnalyzedTrack } from './audio/types.ts';
+import {
+  STORY_PRESET_LIST,
+  generateStoryScript,
+  inferStoryPresetFromPrompt,
+} from './cinema/storyDirector.ts';
+import { ThreeStoryRenderer } from './cinema/storyRenderer.ts';
+import type { StoryPresetId, StoryScript } from './cinema/types.ts';
 import { WebGLAsciiEngine, type AsciiRenderMode } from './engine/webglPipeline.ts';
-import { CINEMA_SCENES, CINEMA_SCENE_LIST } from './engine/shaders/scenes.ts';
+import { CINEMA_SCENE_LIST } from './engine/shaders/scenes.ts';
 import {
   exportAsciiVideo,
   isWebCodecsAvailable,
@@ -12,8 +19,10 @@ import {
 } from './export/videoExporter.ts';
 import './styles.css';
 import {
+  POSE_CYCLE,
   drawWaveformTimeline,
   formatTimecode,
+  renderStoryActBlocks,
   renderStoryboardBlocks,
 } from './ui/timeline.ts';
 import {
@@ -42,10 +51,10 @@ const dropPrompt = document.getElementById('drop-prompt') as HTMLElement;
 const audioFileInput = document.getElementById('audio-file-input') as HTMLInputElement;
 const btnUpload = document.getElementById('btn-upload') as HTMLButtonElement;
 const btnDropUpload = document.getElementById('btn-drop-upload') as HTMLButtonElement;
+const btnDemoIcarus = document.getElementById('btn-demo-icarus') as HTMLButtonElement;
 const btnDemoRnb = document.getElementById('btn-demo-rnb') as HTMLButtonElement;
-const btnDemoSynth = document.getElementById('btn-demo-synth') as HTMLButtonElement;
+const btnDropIcarus = document.getElementById('btn-drop-icarus') as HTMLButtonElement;
 const btnDropRnb = document.getElementById('btn-drop-rnb') as HTMLButtonElement;
-const btnDropSynth = document.getElementById('btn-drop-synth') as HTMLButtonElement;
 const btnExport = document.getElementById('btn-export') as HTMLButtonElement;
 const btnFullscreen = document.getElementById('btn-fullscreen') as HTMLButtonElement;
 
@@ -59,7 +68,17 @@ const timecodeEl = document.getElementById('timecode') as HTMLElement;
 const beatLed = document.getElementById('beat-led') as HTMLElement;
 const beatLabel = document.getElementById('beat-label') as HTMLElement;
 const volumeSlider = document.getElementById('volume-slider') as HTMLInputElement;
+const sbTitle = document.getElementById('sb-title') as HTMLElement;
 const storyboardTrack = document.getElementById('storyboard-track') as HTMLElement;
+
+const engineModeSegmented = document.getElementById('engine-mode-segmented') as HTMLElement;
+const storyPanel = document.getElementById('story-panel') as HTMLElement;
+const abstractPanel = document.getElementById('abstract-panel') as HTMLElement;
+const storyPresetGrid = document.getElementById('story-preset-grid') as HTMLElement;
+const storyPromptInput = document.getElementById('story-prompt-input') as HTMLInputElement;
+const btnGenerateStory = document.getElementById('btn-generate-story') as HTMLButtonElement;
+const lyricsInput = document.getElementById('lyrics-input') as HTMLTextAreaElement;
+const toggleSubtitles = document.getElementById('toggle-subtitles') as HTMLInputElement;
 
 const btnRemix = document.getElementById('btn-remix') as HTMLButtonElement;
 const modeSegmented = document.getElementById('mode-segmented') as HTMLElement;
@@ -77,8 +96,6 @@ const sliderEdge = document.getElementById('slider-edge') as HTMLInputElement;
 const valEdge = document.getElementById('val-edge') as HTMLElement;
 const sliderTrails = document.getElementById('slider-trails') as HTMLInputElement;
 const valTrails = document.getElementById('val-trails') as HTMLElement;
-const sliderReactivity = document.getElementById('slider-reactivity') as HTMLInputElement;
-const valReactivity = document.getElementById('val-reactivity') as HTMLElement;
 const sliderSpeed = document.getElementById('slider-speed') as HTMLInputElement;
 const valSpeed = document.getElementById('val-speed') as HTMLElement;
 const sliderGlow = document.getElementById('slider-glow') as HTMLInputElement;
@@ -107,9 +124,15 @@ const exportErrorEl = document.getElementById('export-error') as HTMLElement;
 
 // Engine & State
 const engine = new WebGLAsciiEngine();
+const storyRenderer = new ThreeStoryRenderer();
 const compositor = new VideoFrameCompositor();
 
 const visualConfig: StudioVisualConfig = {
+  engineMode: 'story',
+  storyPreset: 'icarus',
+  storyPrompt: '',
+  lyricsText: '',
+  showSubtitles: true,
   mode: 'auto',
   lockedSceneId: 'chrome',
   themeId: 'editorial-noir',
@@ -119,13 +142,13 @@ const visualConfig: StudioVisualConfig = {
   densityCols: 96,
   contrast: 2.15,
   edgeDetail: 0.75,
-  trails: 0.42,
+  trails: 0.32,
   grain: 0.12,
   reactivity: 1.15,
   speed: 1.0,
   glow: 0.32,
   scanlines: false,
-  glitch: true,
+  glitch: false,
   showHud: true,
 };
 
@@ -135,13 +158,13 @@ let sourceNode: AudioBufferSourceNode | null = null;
 
 let currentTrack: AnalyzedTrack | null = null;
 let cues: SceneCue[] = [];
+let storyScript: StoryScript | null = null;
 let remixSalt = 0;
 
 let isPlaying = false;
 let playOffset = 0;
 let playStartedAtCtxTime = 0;
-let activeCueId: number | null = null;
-let lastBeatFlash = -1;
+let activeBlockId: number | null = null;
 
 // Export Modal state
 let exportResolution: ExportResolution = '720p';
@@ -245,38 +268,96 @@ function seekTo(time: number): void {
   }
 }
 
+function rebuildStoryScript(): void {
+  if (!currentTrack) return;
+  storyScript = generateStoryScript(currentTrack, {
+    presetId: visualConfig.storyPreset,
+    prompt: visualConfig.storyPrompt,
+    lyricsText: visualConfig.lyricsText,
+  });
+  syncPresetChips();
+  syncStoryboardUI();
+}
+
 function syncStoryboardUI(): void {
   if (!currentTrack) {
     storyboardTrack.innerHTML = '';
     return;
   }
-  renderStoryboardBlocks(
-    storyboardTrack,
-    cues,
-    currentTrack.duration,
-    activeCueId,
-    (t) => seekTo(t),
-    (cueId) => {
-      const idx = cues.findIndex((c) => c.id === cueId);
-      if (idx === -1) return;
-      const curScene = cues[idx].sceneId;
-      const curPos = CINEMA_SCENE_LIST.findIndex((s) => s.id === curScene);
-      const nextScene = CINEMA_SCENE_LIST[(curPos + 1) % CINEMA_SCENE_LIST.length].id;
-      cues[idx].sceneId = nextScene;
-      syncStoryboardUI();
-      renderPreviewOnce();
-    },
-  );
+
+  if (visualConfig.engineMode === 'story' && storyScript) {
+    sbTitle.textContent = `STORY ACTS · ${storyScript.title.toUpperCase()}`;
+    renderStoryActBlocks(
+      storyboardTrack,
+      storyScript.acts,
+      currentTrack.duration,
+      activeBlockId,
+      (t) => seekTo(t),
+      (actId) => {
+        if (!storyScript) return;
+        const act = storyScript.acts.find((a) => a.id === actId);
+        if (!act) return;
+        const curPos = POSE_CYCLE.indexOf(act.pose);
+        act.pose = POSE_CYCLE[(curPos + 1) % POSE_CYCLE.length];
+        syncStoryboardUI();
+        renderPreviewOnce();
+      },
+    );
+  } else {
+    sbTitle.textContent = 'ABSTRACT SHADER STORYBOARD';
+    renderStoryboardBlocks(
+      storyboardTrack,
+      cues,
+      currentTrack.duration,
+      activeBlockId,
+      (t) => seekTo(t),
+      (cueId) => {
+        const idx = cues.findIndex((c) => c.id === cueId);
+        if (idx === -1) return;
+        const curScene = cues[idx].sceneId;
+        const curPos = CINEMA_SCENE_LIST.findIndex((s) => s.id === curScene);
+        const nextScene = CINEMA_SCENE_LIST[(curPos + 1) % CINEMA_SCENE_LIST.length].id;
+        cues[idx].sceneId = nextScene;
+        syncStoryboardUI();
+        renderPreviewOnce();
+      },
+    );
+  }
 }
 
-function loadAnalyzedTrack(track: AnalyzedTrack, autoPlay = true): void {
+function loadAnalyzedTrack(
+  track: AnalyzedTrack,
+  suggestedPreset?: StoryPresetId,
+  autoPlay = true,
+): void {
   pausePlayback();
   currentTrack = track;
   playOffset = 0;
   remixSalt = 0;
   engine.resetFeedback();
+
+  if (suggestedPreset) {
+    visualConfig.storyPreset = suggestedPreset;
+  } else if (visualConfig.storyPrompt.trim().length > 0 || visualConfig.lyricsText.trim().length > 0) {
+    visualConfig.storyPreset = inferStoryPresetFromPrompt(
+      visualConfig.storyPrompt,
+      visualConfig.lyricsText,
+      track.name,
+    );
+  } else {
+    visualConfig.storyPreset = inferStoryPresetFromPrompt('', '', track.name);
+  }
+
   cues = generateStoryboard(track, track.seed);
-  activeCueId = cues[0]?.id ?? null;
+  storyScript = generateStoryScript(track, {
+    presetId: visualConfig.storyPreset,
+    prompt: visualConfig.storyPrompt,
+    lyricsText: visualConfig.lyricsText,
+  });
+  activeBlockId =
+    visualConfig.engineMode === 'story'
+      ? storyScript.acts[0]?.id ?? 0
+      : cues[0]?.id ?? 0;
 
   dropPrompt.hidden = true;
   btnPlay.disabled = false;
@@ -285,6 +366,7 @@ function loadAnalyzedTrack(track: AnalyzedTrack, autoPlay = true): void {
   pillDot.classList.add('active');
   trackStatusText.textContent = `${track.name} · ${formatTimecode(track.duration)} · ${track.bpm} BPM · ${track.mood.toUpperCase()}`;
 
+  syncPresetChips();
   syncStoryboardUI();
   renderPreviewOnce();
   if (autoPlay) {
@@ -301,7 +383,7 @@ async function handleUploadedFile(file: File): Promise<void> {
     const arrayBuf = await file.arrayBuffer();
     const decoded = await ctx.decodeAudioData(arrayBuf);
     const analyzed = analyzeAudioBuffer(decoded, file.name);
-    loadAnalyzedTrack(analyzed, true);
+    loadAnalyzedTrack(analyzed, undefined, true);
   } catch (err) {
     console.error(err);
     trackStatusText.textContent = `Failed to decode audio file (${err instanceof Error ? err.message : 'unsupported format'})`;
@@ -311,14 +393,21 @@ async function handleUploadedFile(file: File): Promise<void> {
 function handleLoadDemo(demoId: DemoTrackId): void {
   const ctx = ensureAudioContext();
   ctx.resume().catch(() => {});
-  const label =
-    demoId === 'midnight-rnb'
-      ? 'Midnight Velvet (96 BPM R&B Demo)'
-      : 'Neon Pulse (124 BPM Synthwave Demo)';
+  const isIcarus = demoId === 'icarus-ascent';
+  const label = isIcarus
+    ? 'Icarus Ascent (Cinematic Demo)'
+    : 'Winner Takes It All (96 BPM R&B Demo)';
+  const preset: StoryPresetId = isIcarus ? 'icarus' : 'winner-takes-all';
+
+  visualConfig.storyPrompt = '';
+  storyPromptInput.value = '';
+  visualConfig.lyricsText = '';
+  lyricsInput.value = '';
+
   trackStatusText.textContent = `Synthesizing ${label}...`;
   const buffer = createDemoTrack(ctx, demoId);
   const analyzed = analyzeAudioBuffer(buffer, label);
-  loadAnalyzedTrack(analyzed, true);
+  loadAnalyzedTrack(analyzed, preset, true);
 }
 
 function syncCanvasResolution(): { width: number; height: number } {
@@ -345,38 +434,33 @@ function renderPreviewOnce(): void {
   }
 
   const t = getCurrentTime();
-  const cue = compositor.renderFrame({
+  const meta = compositor.renderFrame({
     targetCtx: asciiCtx,
     width,
     height,
     track: currentTrack,
     cues,
+    storyScript,
+    storyRenderer,
     time: t,
     config: visualConfig,
     engine,
   });
 
-  const frame = sampleTrackAt(currentTrack, t);
-
   timecodeEl.textContent = `${formatTimecode(t)} / ${formatTimecode(currentTrack.duration)}`;
-  hudSection.textContent = cue.sectionType.toUpperCase();
-  const activeSceneId =
-    visualConfig.mode === 'single' ? visualConfig.lockedSceneId : cue.sceneId;
-  hudScene.textContent = CINEMA_SCENES[activeSceneId].name.toUpperCase();
+  hudSection.textContent = meta.sectionTag;
+  hudScene.textContent = meta.label.toUpperCase();
+  beatLabel.textContent = meta.label.toUpperCase();
 
-  beatLabel.textContent = `BEAT ${(frame.beatIndex % 4) + 1} · BAR ${frame.barIndex + 1}`;
-  if (frame.beatIndex !== lastBeatFlash && (frame.isKick || frame.beatPhase < 0.2)) {
-    lastBeatFlash = frame.beatIndex;
+  if (meta.activeId !== activeBlockId) {
+    activeBlockId = meta.activeId;
     beatLed.classList.add('flash');
-    setTimeout(() => beatLed.classList.remove('flash'), 90);
-  }
+    setTimeout(() => beatLed.classList.remove('flash'), 120);
 
-  if (cue.id !== activeCueId) {
-    activeCueId = cue.id;
     const blocks = storyboardTrack.querySelectorAll('.cue-block');
     blocks.forEach((b) => {
       const el = b as HTMLElement;
-      el.classList.toggle('active', Number(el.dataset.cueId) === activeCueId);
+      el.classList.toggle('active', Number(el.dataset.cueId) === activeBlockId);
     });
   }
 
@@ -388,7 +472,40 @@ function animationLoop(): void {
   requestAnimationFrame(animationLoop);
 }
 
+function syncPresetChips(): void {
+  storyPresetGrid.querySelectorAll('.preset-chip').forEach((el) => {
+    const id = (el as HTMLElement).dataset.preset;
+    el.classList.toggle('active', id === (storyScript?.presetId ?? visualConfig.storyPreset));
+  });
+}
+
 function initSidebarControls(): void {
+  // Story Presets
+  storyPresetGrid.innerHTML = '';
+  for (const preset of STORY_PRESET_LIST) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = `preset-chip${preset.id === visualConfig.storyPreset ? ' active' : ''}`;
+    btn.dataset.preset = preset.id;
+    const title = document.createElement('strong');
+    title.textContent = preset.name;
+    const tag = document.createElement('span');
+    tag.textContent = preset.tagline;
+    btn.append(title, tag);
+    btn.addEventListener('click', () => {
+      visualConfig.storyPreset = preset.id;
+      visualConfig.storyPrompt = '';
+      storyPromptInput.value = '';
+      visualConfig.engineMode = 'story';
+      syncEngineModeUI();
+      engine.resetFeedback();
+      rebuildStoryScript();
+      renderPreviewOnce();
+    });
+    storyPresetGrid.appendChild(btn);
+  }
+
+  // 8 Abstract Scene chips
   sceneGrid.innerHTML = '';
   for (const scene of CINEMA_SCENE_LIST) {
     const btn = document.createElement('button');
@@ -406,6 +523,7 @@ function initSidebarControls(): void {
     sceneGrid.appendChild(btn);
   }
 
+  // 8 Editorial Theme swatches
   themeGrid.innerHTML = '';
   for (const theme of THEME_LIST) {
     const btn = document.createElement('button');
@@ -443,6 +561,7 @@ function initSidebarControls(): void {
     themeGrid.appendChild(btn);
   }
 
+  // Charsets
   charsetSelect.innerHTML = '';
   for (const cs of CHARSET_LIST) {
     const opt = document.createElement('option');
@@ -454,6 +573,18 @@ function initSidebarControls(): void {
   charsetSelect.addEventListener('change', () => {
     visualConfig.charsetId = charsetSelect.value as CharsetId;
   });
+}
+
+function syncEngineModeUI(): void {
+  engineModeSegmented.querySelectorAll('.seg-btn').forEach((b) => {
+    b.classList.toggle(
+      'active',
+      (b as HTMLElement).dataset.engine === visualConfig.engineMode,
+    );
+  });
+  const isStory = visualConfig.engineMode === 'story';
+  storyPanel.hidden = !isStory;
+  abstractPanel.hidden = isStory;
 }
 
 function syncModeButtons(): void {
@@ -486,10 +617,10 @@ audioFileInput.addEventListener('change', () => {
   }
 });
 
+btnDemoIcarus.addEventListener('click', () => handleLoadDemo('icarus-ascent'));
+btnDropIcarus.addEventListener('click', () => handleLoadDemo('icarus-ascent'));
 btnDemoRnb.addEventListener('click', () => handleLoadDemo('midnight-rnb'));
 btnDropRnb.addEventListener('click', () => handleLoadDemo('midnight-rnb'));
-btnDemoSynth.addEventListener('click', () => handleLoadDemo('neon-synthwave'));
-btnDropSynth.addEventListener('click', () => handleLoadDemo('neon-synthwave'));
 
 btnPlay.addEventListener('click', () => {
   if (!currentTrack) return;
@@ -498,12 +629,14 @@ btnPlay.addEventListener('click', () => {
 });
 
 window.addEventListener('keydown', (e) => {
+  const tag = document.activeElement?.tagName;
   if (
     e.code === 'Space' &&
     currentTrack &&
     exportModal.hidden &&
-    document.activeElement?.tagName !== 'INPUT' &&
-    document.activeElement?.tagName !== 'SELECT'
+    tag !== 'INPUT' &&
+    tag !== 'TEXTAREA' &&
+    tag !== 'SELECT'
   ) {
     e.preventDefault();
     if (isPlaying) pausePlayback();
@@ -544,6 +677,46 @@ stageWrapper.addEventListener('drop', (e) => {
   stageWrapper.classList.remove('drag-over');
   const file = e.dataTransfer?.files?.[0];
   if (file) void handleUploadedFile(file);
+});
+
+engineModeSegmented.addEventListener('click', (e) => {
+  const btn = (e.target as HTMLElement).closest('.seg-btn') as HTMLElement | null;
+  if (!btn?.dataset.engine) return;
+  visualConfig.engineMode = btn.dataset.engine as 'story' | 'abstract';
+  syncEngineModeUI();
+  engine.resetFeedback();
+  syncStoryboardUI();
+  renderPreviewOnce();
+});
+
+function applyPromptAndLyrics(): void {
+  visualConfig.storyPrompt = storyPromptInput.value;
+  visualConfig.lyricsText = lyricsInput.value;
+  if (visualConfig.storyPrompt.trim().length > 0 || visualConfig.lyricsText.trim().length > 0) {
+    visualConfig.storyPreset = 'custom';
+  }
+  if (currentTrack) {
+    engine.resetFeedback();
+    rebuildStoryScript();
+    renderPreviewOnce();
+  }
+}
+
+btnGenerateStory.addEventListener('click', applyPromptAndLyrics);
+storyPromptInput.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    applyPromptAndLyrics();
+  }
+});
+lyricsInput.addEventListener('input', () => {
+  visualConfig.lyricsText = lyricsInput.value;
+  if (currentTrack) {
+    rebuildStoryScript();
+  }
+});
+toggleSubtitles.addEventListener('change', () => {
+  visualConfig.showSubtitles = toggleSubtitles.checked;
 });
 
 modeSegmented.addEventListener('click', (e) => {
@@ -604,11 +777,6 @@ sliderEdge.addEventListener('input', () => {
 sliderTrails.addEventListener('input', () => {
   visualConfig.trails = Number(sliderTrails.value);
   valTrails.textContent = `${Math.round(visualConfig.trails * 100)}%`;
-});
-
-sliderReactivity.addEventListener('input', () => {
-  visualConfig.reactivity = Number(sliderReactivity.value);
-  valReactivity.textContent = `${visualConfig.reactivity.toFixed(2)}×`;
 });
 
 sliderSpeed.addEventListener('input', () => {
@@ -704,6 +872,7 @@ btnStartExport.addEventListener('click', async () => {
     const result = await exportAsciiVideo(
       currentTrack,
       cues,
+      storyScript,
       visualConfig,
       {
         resolution: exportResolution,
@@ -740,6 +909,7 @@ btnStartExport.addEventListener('click', async () => {
 
 // Boot
 initSidebarControls();
+syncEngineModeUI();
 syncModeButtons();
 syncSceneChips();
 requestAnimationFrame(animationLoop);

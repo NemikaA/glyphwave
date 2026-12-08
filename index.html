@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>GlyphWave — Cinema WebGL2 ASCII Music Video Studio</title>
+    <title>GlyphWave — 3D Story Cinema ASCII Music Video Studio</title>
   </head>
   <body>
     <div id="app" class="studio-shell">
@@ -12,13 +12,13 @@
           <span class="brand-glyph" aria-hidden="true">▓</span>
           <div class="brand-text">
             <span class="brand-name">GLYPHWAVE</span>
-            <span class="brand-sub">WEBGL2 EDGE + 6D SHAPE ASCII ENGINE</span>
+            <span class="brand-sub">3D NARRATIVE ASCII CINEMA ENGINE</span>
           </div>
         </div>
 
         <div class="track-pill" id="track-pill">
           <span class="pill-dot" id="pill-dot"></span>
-          <span id="track-status-text">No audio loaded — drop a file or try a Demo Track</span>
+          <span id="track-status-text">No audio loaded — drop a song or try Demo: Icarus</span>
         </div>
 
         <div class="header-actions">
@@ -31,11 +31,11 @@
           <button type="button" id="btn-upload" class="btn btn-secondary">
             Upload Music
           </button>
-          <button type="button" id="btn-demo-rnb" class="btn btn-ghost">
-            Demo: R&amp;B
+          <button type="button" id="btn-demo-icarus" class="btn btn-ghost">
+            Demo: Icarus
           </button>
-          <button type="button" id="btn-demo-synth" class="btn btn-ghost">
-            Demo: Synth
+          <button type="button" id="btn-demo-rnb" class="btn btn-ghost">
+            Demo: Winner R&amp;B
           </button>
           <button type="button" id="btn-export" class="btn btn-primary" disabled>
             Export Video
@@ -51,7 +51,7 @@
 
               <div class="stage-overlay-hud" id="stage-hud">
                 <span class="hud-badge" id="hud-section">READY</span>
-                <span class="hud-badge hud-scene" id="hud-scene">IDLE</span>
+                <span class="hud-badge hud-scene" id="hud-scene">STORY CINEMA</span>
               </div>
 
               <button
@@ -67,26 +67,25 @@
               <div class="drop-prompt" id="drop-prompt">
                 <div class="drop-card">
                   <div class="drop-ascii" aria-hidden="true">
-                    ╔════════════════════════════════════╗<br />
-                    ║  ▓▓  GLYPHWAVE CINEMA STUDIO   ▓▓  ║<br />
-                    ╚════════════════════════════════════╝
+                    ╔═════════════════════════════════════╗<br />
+                    ║  ▓▓  GLYPHWAVE STORY CINEMA    ▓▓  ║<br />
+                    ╚═════════════════════════════════════╝
                   </div>
-                  <h2>Drop any music track here</h2>
+                  <h2>Turn any song into a 3D ASCII story film</h2>
                   <p>
-                    Real-time WebGL2 raymarched 3D scenes rendered through Acerola
-                    Sobel directional edges, Alex Harri 6D shape-vectors &amp;
-                    optical motion trails — tailored for R&amp;B, pop, indie, hip-hop
-                    &amp; electronic music.
+                    Pure-code articulated 3D characters, feathered wings, monumental
+                    staircases, and emotional camera arcs rendered through WebGL2
+                    Acerola edge strokes &amp; 6D shape-vector ASCII shaders.
                   </p>
                   <div class="drop-actions">
                     <button type="button" id="btn-drop-upload" class="btn btn-primary">
-                      Choose MP3 / WAV / OGG
+                      Upload Song (MP3 / WAV)
                     </button>
-                    <button type="button" id="btn-drop-rnb" class="btn btn-secondary">
-                      Try 96 BPM R&amp;B Groove
+                    <button type="button" id="btn-drop-icarus" class="btn btn-secondary">
+                      Watch Demo: Icarus &amp; The Sun
                     </button>
-                    <button type="button" id="btn-drop-synth" class="btn btn-ghost">
-                      Try 124 BPM Synthwave
+                    <button type="button" id="btn-drop-rnb" class="btn btn-ghost">
+                      Watch Demo: Winner Takes It All
                     </button>
                   </div>
                 </div>
@@ -112,7 +111,7 @@
               <div class="transport-center">
                 <span class="beat-meter" id="beat-meter">
                   <span class="beat-led" id="beat-led"></span>
-                  <span id="beat-label">BEAT 1 · BAR 1</span>
+                  <span id="beat-label">ACT I</span>
                 </span>
               </div>
 
@@ -136,8 +135,8 @@
             </div>
 
             <div class="storyboard-header">
-              <span class="sb-title">AUTO-CHOREOGRAPHY STORYBOARD</span>
-              <span class="sb-hint">Click a cue to seek · Click ↻ to swap scene</span>
+              <span class="sb-title" id="sb-title">STORY ACTS TIMELINE</span>
+              <span class="sb-hint">Click an act to seek · Click ↻ to cycle pose / scene</span>
             </div>
             <div class="storyboard-track" id="storyboard-track"></div>
           </section>
@@ -145,8 +144,58 @@
 
         <aside class="sidebar">
           <div class="panel-group">
+            <h3>Engine Mode</h3>
+            <div class="segmented" id="engine-mode-segmented">
+              <button type="button" class="seg-btn active" data-engine="story">
+                Story Cinema
+              </button>
+              <button type="button" class="seg-btn" data-engine="abstract">
+                Abstract 3D
+              </button>
+            </div>
+          </div>
+
+          <!-- Story Cinema Controls -->
+          <div class="panel-group" id="story-panel">
+            <h3>Story Director</h3>
+
+            <div class="preset-grid" id="story-preset-grid"></div>
+
+            <label class="text-field">
+              <span class="control-label">Song / Story Prompt</span>
+              <div class="prompt-row">
+                <input
+                  type="text"
+                  id="story-prompt-input"
+                  class="text-input"
+                  placeholder="e.g., Icarus flying too close to the sun"
+                />
+                <button type="button" id="btn-generate-story" class="btn-mini">
+                  Apply
+                </button>
+              </div>
+            </label>
+
+            <label class="text-field">
+              <span class="control-label">Optional Lyrics (plain or [mm:ss] LRC)</span>
+              <textarea
+                id="lyrics-input"
+                class="textarea-input"
+                rows="3"
+                placeholder="Paste lyrics to display as story captions..."
+              ></textarea>
+            </label>
+
+            <label class="toggle-row">
+              <span>Show Story / Lyric Subtitles</span>
+              <input type="checkbox" id="toggle-subtitles" checked />
+            </label>
+          </div>
+
+          <!-- Abstract Shaders Controls -->
+          <div class="panel-group" id="abstract-panel" hidden>
             <div class="panel-title-row">
-              <h3>Director Mode</h3>
+              <h3>Abstract Shaders</h3>
               <button
                 type="button"
                 id="btn-remix"
@@ -229,17 +278,9 @@
             <label class="slider-row">
               <div class="slider-head">
                 <span>Motion Trails</span>
-                <span id="val-trails" class="slider-val">42%</span>
+                <span id="val-trails" class="slider-val">32%</span>
               </div>
-              <input type="range" id="slider-trails" min="0" max="0.82" step="0.02" value="0.42" />
-            </label>
-
-            <label class="slider-row">
-              <div class="slider-head">
-                <span>Audio Reactivity</span>
-                <span id="val-reactivity" class="slider-val">1.15×</span>
-              </div>
-              <input type="range" id="slider-reactivity" min="0.4" max="2.0" step="0.05" value="1.15" />
+              <input type="range" id="slider-trails" min="0" max="0.82" step="0.02" value="0.32" />
             </label>
 
             <label class="slider-row">
@@ -274,8 +315,8 @@
               <input type="checkbox" id="toggle-scanlines" />
             </label>
             <label class="toggle-row">
-              <span>Beat Chromatic Split</span>
-              <input type="checkbox" id="toggle-glitch" checked />
+              <span>Transient Chromatic Split</span>
+              <input type="checkbox" id="toggle-glitch" />
             </label>
             <label class="toggle-row">
               <span>Editorial Frame &amp; Title</span>

@@ -1,7 +1,19 @@
 import type { AnalyzedTrack } from '../audio/types.ts';
+import type { CharacterPoseId, StoryAct } from '../cinema/types.ts';
 import { CINEMA_SCENES, CINEMA_SCENE_LIST } from '../engine/shaders/scenes.ts';
 import type { SceneCue } from '../visuals/choreographer.ts';
 import { THEMES, type ThemeId } from '../visuals/themes.ts';
+
+export const POSE_CYCLE: CharacterPoseId[] = [
+  'solitude',
+  'walk',
+  'climb',
+  'triumph',
+  'fly-ascend',
+  'reach-sun',
+  'fall',
+  'drift',
+];
 
 export function formatTimecode(seconds: number): string {
   const safe = Math.max(0, Number.isFinite(seconds) ? seconds : 0);
@@ -65,6 +77,54 @@ export function drawWaveformTimeline(
 
   ctx.fillStyle = '#ffffff';
   ctx.fillRect(Math.max(0, playX - 1), 0, 2, h);
+}
+
+export function renderStoryActBlocks(
+  container: HTMLElement,
+  acts: StoryAct[],
+  duration: number,
+  activeActId: number | null,
+  onSeek: (time: number) => void,
+  onCycleActPose: (actId: number) => void,
+): void {
+  container.innerHTML = '';
+  if (acts.length === 0 || duration <= 0) return;
+
+  for (const act of acts) {
+    const frac = Math.max(0.08, (act.endTime - act.startTime) / duration);
+    const el = document.createElement('div');
+    el.className = `cue-block${act.id === activeActId ? ' active' : ''}`;
+    el.dataset.cueId = String(act.id);
+    el.style.flex = `${frac} 1 0%`;
+    el.title = `${act.title}: ${act.subtitle} (${formatTimecode(act.startTime)} - ${formatTimecode(act.endTime)})`;
+
+    const info = document.createElement('div');
+    info.className = 'cue-info';
+
+    const secSpan = document.createElement('span');
+    secSpan.className = 'cue-sec';
+    secSpan.textContent = act.title;
+
+    const sceneSpan = document.createElement('span');
+    sceneSpan.className = 'cue-scene';
+    sceneSpan.textContent = `${act.pose} · ${act.environment}`;
+
+    info.append(secSpan, sceneSpan);
+
+    const swapBtn = document.createElement('button');
+    swapBtn.type = 'button';
+    swapBtn.className = 'cue-swap';
+    swapBtn.textContent = '↻';
+    swapBtn.title = 'Cycle character pose for this act';
+    swapBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      onCycleActPose(act.id);
+    });
+
+    el.append(info, swapBtn);
+    el.addEventListener('click', () => onSeek(act.startTime));
+    container.appendChild(el);
+  }
 }
 
 export function renderStoryboardBlocks(

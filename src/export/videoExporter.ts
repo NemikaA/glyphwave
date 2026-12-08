@@ -1,5 +1,7 @@
 import { ArrayBufferTarget, Muxer } from 'mp4-muxer';
 import type { AnalyzedTrack } from '../audio/types.ts';
+import { ThreeStoryRenderer } from '../cinema/storyRenderer.ts';
+import type { StoryScript } from '../cinema/types.ts';
 import { WebGLAsciiEngine } from '../engine/webglPipeline.ts';
 import {
   VideoFrameCompositor,
@@ -19,7 +21,7 @@ export interface ExportOptions {
 
 export interface ExportProgress {
   phase: 'preparing' | 'encoding-audio' | 'encoding-video' | 'muxing' | 'recording';
-  progress: number; // 0..1
+  progress: number;
   currentFrame: number;
   totalFrames: number;
   etaSeconds: number;
@@ -146,6 +148,7 @@ function yieldToMain(): Promise<void> {
 async function exportMp4Offline(
   track: AnalyzedTrack,
   cues: SceneCue[],
+  storyScript: StoryScript | null,
   visualConfig: StudioVisualConfig,
   exportOpts: ExportOptions,
   onProgress: (p: ExportProgress) => void,
@@ -156,7 +159,6 @@ async function exportMp4Offline(
     exportOpts.resolution,
   );
   const fps = exportOpts.fps;
-  // Higher bitrate preserves crisp ASCII glyph edges under Reels / YouTube compression
   const bitrate = exportOpts.resolution === '1080p' ? 12_000_000 : 7_000_000;
 
   onProgress({
@@ -223,6 +225,8 @@ async function exportMp4Offline(
   audioEncoder.configure(audioProbe.config);
 
   const engine = new WebGLAsciiEngine();
+  const storyRenderer =
+    visualConfig.engineMode === 'story' ? new ThreeStoryRenderer() : null;
 
   try {
     const chunkFrames = 4096;
@@ -305,6 +309,8 @@ async function exportMp4Offline(
         height,
         track,
         cues,
+        storyScript,
+        storyRenderer,
         time: t,
         config: visualConfig,
         engine,
@@ -335,7 +341,7 @@ async function exportMp4Offline(
           currentFrame: f + 1,
           totalFrames,
           etaSeconds: remaining,
-          message: `Rendering WebGL2 ASCII frame ${f + 1} / ${totalFrames}`,
+          message: `Rendering ASCII frame ${f + 1} / ${totalFrames}`,
         });
         await yieldToMain();
       }
@@ -360,6 +366,7 @@ async function exportMp4Offline(
       format: 'mp4',
     };
   } finally {
+    storyRenderer?.dispose();
     engine.dispose();
     try {
       if (videoEncoder.state !== 'closed') videoEncoder.close();
@@ -377,6 +384,7 @@ async function exportMp4Offline(
 async function exportWebmLive(
   track: AnalyzedTrack,
   cues: SceneCue[],
+  storyScript: StoryScript | null,
   visualConfig: StudioVisualConfig,
   exportOpts: ExportOptions,
   onProgress: (p: ExportProgress) => void,
@@ -394,6 +402,8 @@ async function exportWebmLive(
   canvas.height = height;
   const ctx = canvas.getContext('2d', { alpha: false })!;
   const engine = new WebGLAsciiEngine();
+  const storyRenderer =
+    visualConfig.engineMode === 'story' ? new ThreeStoryRenderer() : null;
   const compositor = new VideoFrameCompositor();
 
   compositor.renderFrame({
@@ -402,6 +412,8 @@ async function exportWebmLive(
     height,
     track,
     cues,
+    storyScript,
+    storyRenderer,
     time: 0,
     config: visualConfig,
     engine,
@@ -448,6 +460,7 @@ async function exportWebmLive(
 
     const cleanup = () => {
       cancelAnimationFrame(rafId);
+      storyRenderer?.dispose();
       engine.dispose();
       try {
         source.stop();
@@ -513,6 +526,8 @@ async function exportWebmLive(
         height,
         track,
         cues,
+        storyScript,
+        storyRenderer,
         time: clamped,
         config: visualConfig,
         engine,
@@ -542,6 +557,7 @@ async function exportWebmLive(
 export async function exportAsciiVideo(
   track: AnalyzedTrack,
   cues: SceneCue[],
+  storyScript: StoryScript | null,
   visualConfig: StudioVisualConfig,
   exportOpts: ExportOptions,
   onProgress: (p: ExportProgress) => void,
@@ -552,6 +568,7 @@ export async function exportAsciiVideo(
       return exportWebmLive(
         track,
         cues,
+        storyScript,
         visualConfig,
         { ...exportOpts, format: 'webm' },
         onProgress,
@@ -562,6 +579,7 @@ export async function exportAsciiVideo(
       return await exportMp4Offline(
         track,
         cues,
+        storyScript,
         visualConfig,
         exportOpts,
         onProgress,
@@ -582,6 +600,7 @@ export async function exportAsciiVideo(
       return exportWebmLive(
         track,
         cues,
+        storyScript,
         visualConfig,
         { ...exportOpts, format: 'webm' },
         onProgress,
@@ -593,6 +612,7 @@ export async function exportAsciiVideo(
   return exportWebmLive(
     track,
     cues,
+    storyScript,
     visualConfig,
     exportOpts,
     onProgress,
