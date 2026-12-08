@@ -1,0 +1,304 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>GlyphWave — Procedural ASCII Music Video Studio</title>
+  </head>
+  <body>
+    <div id="app" class="studio-shell">
+      <header class="topbar">
+        <div class="brand">
+          <span class="brand-glyph" aria-hidden="true">▓</span>
+          <div class="brand-text">
+            <span class="brand-name">GLYPHWAVE</span>
+            <span class="brand-sub">CODE-DRIVEN ASCII VIDEO ENGINE</span>
+          </div>
+        </div>
+
+        <div class="track-pill" id="track-pill">
+          <span class="pill-dot" id="pill-dot"></span>
+          <span id="track-status-text">No audio loaded — drop a file or try Demo Track</span>
+        </div>
+
+        <div class="header-actions">
+          <input
+            type="file"
+            id="audio-file-input"
+            accept="audio/*,.mp3,.wav,.ogg,.flac,.m4a,.aac,.webm"
+            hidden
+          />
+          <button type="button" id="btn-upload" class="btn btn-secondary">
+            Upload Music
+          </button>
+          <button type="button" id="btn-demo" class="btn btn-ghost">
+            Demo Track
+          </button>
+          <button type="button" id="btn-export" class="btn btn-primary" disabled>
+            Export Video
+          </button>
+        </div>
+      </header>
+
+      <main class="workspace">
+        <section class="stage-column">
+          <div class="stage-wrapper" id="stage-wrapper">
+            <div class="stage-frame ratio-16-9" id="stage-frame">
+              <canvas id="ascii-canvas"></canvas>
+
+              <div class="stage-overlay-hud" id="stage-hud">
+                <span class="hud-badge" id="hud-section">READY</span>
+                <span class="hud-badge hud-scene" id="hud-scene">IDLE</span>
+              </div>
+
+              <button
+                type="button"
+                id="btn-fullscreen"
+                class="btn-icon stage-fs-btn"
+                title="Toggle Fullscreen"
+                aria-label="Toggle Fullscreen"
+              >
+                ⛶
+              </button>
+
+              <div class="drop-prompt" id="drop-prompt">
+                <div class="drop-card">
+                  <div class="drop-ascii" aria-hidden="true">
+                    ╔══════════════════════════════╗<br />
+                    ║  ▓▓▓  GLYPHWAVE STUDIO  ▓▓▓  ║<br />
+                    ╚══════════════════════════════╝
+                  </div>
+                  <h2>Drop your music file here</h2>
+                  <p>
+                    Pure TypeScript DSP + procedural math shaders generate an
+                    auto-choreographed 60fps ASCII music video — zero ML weights.
+                  </p>
+                  <div class="drop-actions">
+                    <button type="button" id="btn-drop-upload" class="btn btn-primary">
+                      Choose MP3 / WAV / OGG
+                    </button>
+                    <button type="button" id="btn-drop-demo" class="btn btn-secondary">
+                      Play Built-in Synthwave Demo
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <section class="timeline-panel">
+            <div class="transport-row">
+              <div class="transport-left">
+                <button
+                  type="button"
+                  id="btn-play"
+                  class="btn-play"
+                  disabled
+                  title="Play / Pause (Space)"
+                >
+                  ▶
+                </button>
+                <div class="timecode" id="timecode">00:00.0 / 00:00.0</div>
+              </div>
+
+              <div class="transport-center">
+                <span class="beat-meter" id="beat-meter">
+                  <span class="beat-led" id="beat-led"></span>
+                  <span id="beat-label">BEAT 1 · BAR 1</span>
+                </span>
+              </div>
+
+              <div class="transport-right">
+                <label class="volume-control" title="Playback Volume">
+                  <span>VOL</span>
+                  <input
+                    type="range"
+                    id="volume-slider"
+                    min="0"
+                    max="1"
+                    step="0.02"
+                    value="0.85"
+                  />
+                </label>
+              </div>
+            </div>
+
+            <div class="waveform-wrap" id="waveform-wrap">
+              <canvas id="waveform-canvas"></canvas>
+            </div>
+
+            <div class="storyboard-header">
+              <span class="sb-title">AUTO-CHOREOGRAPHY STORYBOARD</span>
+              <span class="sb-hint">Click a cue to seek · Click ↻ to swap scene</span>
+            </div>
+            <div class="storyboard-track" id="storyboard-track"></div>
+          </section>
+        </section>
+
+        <aside class="sidebar">
+          <div class="panel-group">
+            <div class="panel-title-row">
+              <h3>Director Mode</h3>
+              <button
+                type="button"
+                id="btn-remix"
+                class="btn-mini"
+                disabled
+                title="Generate a fresh storyboard choreography"
+              >
+                ↻ Remix
+              </button>
+            </div>
+            <div class="segmented" id="mode-segmented">
+              <button type="button" class="seg-btn active" data-mode="auto">
+                Auto-Choreograph
+              </button>
+              <button type="button" class="seg-btn" data-mode="single">
+                Single Scene
+              </button>
+            </div>
+            <div class="scene-grid" id="scene-grid"></div>
+          </div>
+
+          <div class="panel-group">
+            <h3>Color Theme</h3>
+            <div class="theme-grid" id="theme-grid"></div>
+          </div>
+
+          <div class="panel-group">
+            <h3>ASCII &amp; Motion</h3>
+
+            <div class="control-row">
+              <span class="control-label">Aspect Ratio</span>
+              <div class="segmented compact" id="ratio-segmented">
+                <button type="button" class="seg-btn active" data-ratio="16:9">16:9</button>
+                <button type="button" class="seg-btn" data-ratio="1:1">1:1</button>
+                <button type="button" class="seg-btn" data-ratio="9:16">9:16</button>
+              </div>
+            </div>
+
+            <label class="control-row">
+              <span class="control-label">Character Set</span>
+              <select id="charset-select" class="select-input"></select>
+            </label>
+
+            <label class="slider-row">
+              <div class="slider-head">
+                <span>Grid Density</span>
+                <span id="val-density" class="slider-val">104 cols</span>
+              </div>
+              <input type="range" id="slider-density" min="48" max="150" step="2" value="104" />
+            </label>
+
+            <label class="slider-row">
+              <div class="slider-head">
+                <span>Audio Reactivity</span>
+                <span id="val-reactivity" class="slider-val">1.15×</span>
+              </div>
+              <input type="range" id="slider-reactivity" min="0.4" max="2.0" step="0.05" value="1.15" />
+            </label>
+
+            <label class="slider-row">
+              <div class="slider-head">
+                <span>Motion Speed</span>
+                <span id="val-speed" class="slider-val">1.00×</span>
+              </div>
+              <input type="range" id="slider-speed" min="0.4" max="2.0" step="0.05" value="1.0" />
+            </label>
+          </div>
+
+          <div class="panel-group">
+            <h3>Post FX</h3>
+            <label class="slider-row">
+              <div class="slider-head">
+                <span>Phosphor Bloom</span>
+                <span id="val-glow" class="slider-val">60%</span>
+              </div>
+              <input type="range" id="slider-glow" min="0" max="1" step="0.05" value="0.6" />
+            </label>
+
+            <label class="toggle-row">
+              <span>CRT Scanlines &amp; Vignette</span>
+              <input type="checkbox" id="toggle-scanlines" checked />
+            </label>
+            <label class="toggle-row">
+              <span>Beat Chromatic &amp; Glitch</span>
+              <input type="checkbox" id="toggle-glitch" checked />
+            </label>
+            <label class="toggle-row">
+              <span>Video Title Watermark</span>
+              <input type="checkbox" id="toggle-hud" checked />
+            </label>
+          </div>
+        </aside>
+      </main>
+    </div>
+
+    <div class="modal-backdrop" id="export-modal" hidden>
+      <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="export-title">
+        <div class="modal-header">
+          <h2 id="export-title">Export ASCII Music Video</h2>
+          <button type="button" id="btn-close-modal" class="btn-icon" aria-label="Close">
+            ✕
+          </button>
+        </div>
+
+        <div class="modal-body">
+          <div class="export-grid">
+            <div class="export-field">
+              <label>Resolution</label>
+              <div class="segmented" id="exp-res-seg">
+                <button type="button" class="seg-btn active" data-res="720p">720p HD</button>
+                <button type="button" class="seg-btn" data-res="1080p">1080p Full HD</button>
+              </div>
+            </div>
+
+            <div class="export-field">
+              <label>Frame Rate</label>
+              <div class="segmented" id="exp-fps-seg">
+                <button type="button" class="seg-btn" data-fps="30">30 fps</button>
+                <button type="button" class="seg-btn active" data-fps="60">60 fps</button>
+              </div>
+            </div>
+
+            <div class="export-field">
+              <label>Format &amp; Encoder</label>
+              <div class="segmented" id="exp-fmt-seg">
+                <button type="button" class="seg-btn active" data-fmt="mp4">
+                  MP4 (Fast Offline)
+                </button>
+                <button type="button" class="seg-btn" data-fmt="webm">
+                  WebM (Live Capture)
+                </button>
+              </div>
+              <p class="field-note" id="encoder-note"></p>
+            </div>
+          </div>
+
+          <div class="export-progress-box" id="export-progress-box" hidden>
+            <div class="progress-bar-bg">
+              <div class="progress-bar-fill" id="export-progress-fill"></div>
+            </div>
+            <div class="progress-meta">
+              <span id="export-status-msg">Preparing...</span>
+              <span id="export-eta-msg">0%</span>
+            </div>
+          </div>
+
+          <div class="export-error" id="export-error" hidden></div>
+        </div>
+
+        <div class="modal-footer">
+          <button type="button" id="btn-cancel-export" class="btn btn-secondary">
+            Cancel
+          </button>
+          <button type="button" id="btn-start-export" class="btn btn-primary">
+            Render &amp; Download Video
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
