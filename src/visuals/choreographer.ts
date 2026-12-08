@@ -1,10 +1,12 @@
 import { sampleTrackAt } from '../audio/analyzer.ts';
 import type { AnalyzedTrack, MoodProfile, SectionType } from '../audio/types.ts';
+import type { MediaSourceController } from '../cinema/mediaEngine.ts';
 import type { ThreeStoryRenderer } from '../cinema/storyRenderer.ts';
 import type { StoryAct, StoryPresetId, StoryScript } from '../cinema/types.ts';
 import { CINEMA_SCENES, type CinemaSceneId } from '../engine/shaders/scenes.ts';
 import type {
   AsciiRenderMode,
+  LayerStyleId,
   WebGLAsciiEngine,
 } from '../engine/webglPipeline.ts';
 import type { TransitionType } from './grid.ts';
@@ -25,7 +27,7 @@ export interface SceneCue {
 export type AspectRatioId = '16:9' | '1:1' | '9:16';
 
 export interface StudioVisualConfig {
-  engineMode: 'story' | 'abstract';
+  engineMode: 'story' | 'media' | 'abstract';
   storyPreset: StoryPresetId;
   storyPrompt: string;
   lyricsText: string;
@@ -35,6 +37,9 @@ export interface StudioVisualConfig {
   themeId: ThemeId;
   charsetId: CharsetId;
   asciiMode: AsciiRenderMode;
+  layerStyle: LayerStyleId;
+  stability: number;
+  dualTone: number;
   aspectRatio: AspectRatioId;
   densityCols: number;
   contrast: number;
@@ -263,8 +268,12 @@ export class VideoFrameCompositor {
     return { act: acts[lastIdx], prevAct: lastIdx > 0 ? acts[lastIdx - 1] : null };
   }
 
-  private getActiveSubtitle(script: StoryScript, act: StoryAct, time: number): string | null {
-    if (script.lyrics.length > 0) {
+  private getActiveSubtitle(
+    script: StoryScript | null | undefined,
+    actSubtitle: string | null,
+    time: number,
+  ): string | null {
+    if (script && script.lyrics.length > 0) {
       for (const line of script.lyrics) {
         if (time >= line.startTime && time <= line.endTime) {
           return line.text;
@@ -272,7 +281,7 @@ export class VideoFrameCompositor {
       }
       return null;
     }
-    return act.subtitle || null;
+    return actSubtitle || null;
   }
 
   private copyToHoldCanvas(src: HTMLCanvasElement): HTMLCanvasElement {
@@ -296,6 +305,8 @@ export class VideoFrameCompositor {
     cues: SceneCue[];
     storyScript?: StoryScript | null;
     storyRenderer?: ThreeStoryRenderer | null;
+    mediaSource?: MediaSourceController | null;
+    isPlaying?: boolean;
     time: number;
     config: StudioVisualConfig;
     engine: WebGLAsciiEngine;
@@ -308,6 +319,8 @@ export class VideoFrameCompositor {
       cues,
       storyScript,
       storyRenderer,
+      mediaSource,
+      isPlaying,
       time,
       config,
       engine,
@@ -320,15 +333,15 @@ export class VideoFrameCompositor {
     );
 
     const frame = sampleTrackAt(track, time);
+    const sceneW = Math.max(200, Math.min(720, cols * 4));
+    const sceneH = Math.max(120, Math.min(720, rows * 6));
 
+    // Mode 1: 3D Narrative Story Cinema (with G-Buffer Depth/Normal Layering!)
     if (config.engineMode === 'story' && storyRenderer && storyScript) {
       const { act, prevAct } = this.getActAt(storyScript.acts, time);
       const actDur = Math.max(0.1, act.endTime - act.startTime);
       const actProgress = Math.max(0, Math.min(1, (time - act.startTime) / actDur));
       const elapsedInAct = time - act.startTime;
-
-      const sceneW = Math.max(200, Math.min(720, cols * 4));
-      const sceneH = Math.max(120, Math.min(720, rows * 6));
 
       const inTransition =
         prevAct !== null &&
@@ -337,11 +350,12 @@ export class VideoFrameCompositor {
 
       let sourceCanvasA: HTMLCanvasElement;
       let sourceCanvasB: HTMLCanvasElement | null = null;
+      let gbufferCanvas: HTMLCanvasElement | null = null;
       let transProgress = 1;
 
       if (inTransition && prevAct) {
         const prevDur = Math.max(0.1, prevAct.endTime - prevAct.startTime);
-        const prevCanvas = storyRenderer.renderStoryFrame(
+        const prevOut = storyRenderer.renderStoryFrame(
           sceneW,
           sceneH,
           prevAct,
@@ -350,8 +364,8 @@ export class VideoFrameCompositor {
           frame,
           config.speed,
         );
-        sourceCanvasA = this.copyToHoldCanvas(prevCanvas);
-        sourceCanvasB = storyRenderer.renderStoryFrame(
+        sourceCanvasA = this.copyToHoldCanvas(prevOut.beautyCanvas);
+        const curOut = storyRenderer.renderStoryFrame(
           sceneW,
           sceneH,
           act,
@@ -360,9 +374,11 @@ export class VideoFrameCompositor {
           frame,
           config.speed,
         );
+        sourceCanvasB = curOut.beautyCanvas;
+        gbufferCanvas = curOut.gbufferCanvas;
         transProgress = elapsedInAct / Math.max(0.05, act.transitionDuration);
       } else {
-        sourceCanvasA = storyRenderer.renderStoryFrame(
+        const curOut = storyRenderer.renderStoryFrame(
           sceneW,
           sceneH,
           act,
@@ -371,6 +387,8 @@ export class VideoFrameCompositor {
           frame,
           config.speed,
         );
+        sourceCanvasA = curOut.beautyCanvas;
+        gbufferCanvas = curOut.gbufferCanvas;
       }
 
       engine.renderFromExternalCanvas({
@@ -382,11 +400,15 @@ export class VideoFrameCompositor {
         frame,
         sourceCanvasA,
         sourceCanvasB,
+        gbufferCanvas,
         transitionProgress: transProgress,
         transitionType: act.transition,
         themeId: config.themeId,
         charsetId: config.charsetId,
         asciiMode: config.asciiMode,
+        layerStyle: config.layerStyle,
+        stability: config.stability,
+        dualTone: config.dualTone,
         contrast: config.contrast,
         edgeDetail: config.edgeDetail,
         trails: config.trails,
@@ -397,7 +419,7 @@ export class VideoFrameCompositor {
       });
 
       const subtitle = config.showSubtitles
-        ? this.getActiveSubtitle(storyScript, act, time)
+        ? this.getActiveSubtitle(storyScript, act.subtitle, time)
         : null;
 
       engine.drawCompositeTo2D(targetCtx, width, height, {
@@ -418,7 +440,69 @@ export class VideoFrameCompositor {
       };
     }
 
-    // Abstract 3D Shader Mode
+    // Mode 2: Media / Video Clip FX Mode (ecoay/ascii-music-video + tplay)
+    if (config.engineMode === 'media' && mediaSource) {
+      const progress01 = time / Math.max(0.01, track.duration);
+      const mediaCanvas = mediaSource.renderFrame(
+        sceneW,
+        sceneH,
+        time,
+        progress01,
+        frame.energySmooth,
+        Boolean(isPlaying),
+      );
+
+      engine.renderFromExternalCanvas({
+        width,
+        height,
+        cols,
+        rows,
+        time,
+        frame,
+        sourceCanvasA: mediaCanvas,
+        gbufferCanvas: null,
+        themeId: config.themeId,
+        charsetId: config.charsetId,
+        asciiMode: config.asciiMode,
+        layerStyle: config.layerStyle,
+        stability: config.stability,
+        dualTone: config.dualTone,
+        contrast: config.contrast,
+        edgeDetail: config.edgeDetail,
+        trails: config.trails,
+        glow: config.glow,
+        grain: config.grain,
+        scanlines: config.scanlines,
+        glitch: config.glitch,
+      });
+
+      const subtitle =
+        config.showSubtitles && storyScript && storyScript.lyrics.length > 0
+          ? this.getActiveSubtitle(storyScript, null, time)
+          : null;
+
+      const mediaStatus = mediaSource.getStatus();
+      const label = mediaStatus.name ? mediaStatus.name : 'MEDIA CLIP FX';
+
+      engine.drawCompositeTo2D(targetCtx, width, height, {
+        showHud: config.showHud,
+        themeId: config.themeId,
+        trackName: track.name,
+        bpm: track.bpm,
+        mood: track.mood,
+        sceneName: label,
+        progress01,
+        subtitle,
+      });
+
+      return {
+        activeId: 0,
+        label,
+        sectionTag: mediaStatus.kind === 'none' ? 'CLIP FX' : mediaStatus.kind.toUpperCase(),
+      };
+    }
+
+    // Mode 3: Abstract 3D Shaders Mode
     const { cue, prevCue } = this.getCueAt(cues, time);
     let activeSceneId: SceneId = cue.sceneId;
     let prevSceneId: SceneId | null = null;
@@ -454,6 +538,9 @@ export class VideoFrameCompositor {
       themeId: config.themeId,
       charsetId: config.charsetId,
       asciiMode: config.asciiMode,
+      layerStyle: config.layerStyle,
+      stability: config.stability,
+      dualTone: config.dualTone,
       contrast: config.contrast,
       edgeDetail: config.edgeDetail,
       trails: config.trails,
@@ -466,27 +553,8 @@ export class VideoFrameCompositor {
     });
 
     const subtitle =
-      config.showSubtitles && storyScript
-        ? this.getActiveSubtitle(
-            storyScript,
-            storyScript.acts[0] ?? {
-              id: 0,
-              startTime: 0,
-              endTime: track.duration,
-              title: '',
-              subtitle: '',
-              environment: 'sun-sky',
-              pose: 'solitude',
-              camera: 'establishing-wide',
-              hasWings: false,
-              hasCompanion: false,
-              sunIntensity: 0.7,
-              weather: 'none',
-              transition: 'crossfade',
-              transitionDuration: 0.5,
-            },
-            time,
-          )
+      config.showSubtitles && storyScript && storyScript.lyrics.length > 0
+        ? this.getActiveSubtitle(storyScript, null, time)
         : null;
 
     engine.drawCompositeTo2D(targetCtx, width, height, {
@@ -497,7 +565,7 @@ export class VideoFrameCompositor {
       mood: track.mood,
       sceneName: CINEMA_SCENES[activeSceneId].name,
       progress01: time / Math.max(0.01, track.duration),
-      subtitle: storyScript && storyScript.lyrics.length > 0 ? subtitle : null,
+      subtitle,
     });
 
     return {

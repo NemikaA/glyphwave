@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import type { AudioFrame } from '../audio/types.ts';
 import { ArticulatedFigure } from './character.ts';
+import type { LoadedCustomModel } from './customAssetLoader.ts';
 import { CinemaEnvironments } from './environments.ts';
 import type { StoryAct } from './types.ts';
 
@@ -9,14 +10,53 @@ function easeInOut(t: number): number {
   return x * x * (3 - 2 * x);
 }
 
+const GBUFFER_VERT = `
+varying vec3 vViewNormal;
+varying float vViewDepth;
+void main() {
+  vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
+  vViewNormal = normalize(normalMatrix * normal);
+  vViewDepth = -mvPos.z;
+  gl_Position = projectionMatrix * mvPos;
+}
+`;
+
+const GBUFFER_FRAG = `
+uniform float uIsHero;
+uniform float uMaxDepth;
+varying vec3 vViewNormal;
+varying float vViewDepth;
+void main() {
+  vec3 n = normalize(vViewNormal) * 0.5 + 0.5;
+  float normDepth = clamp(vViewDepth / max(1.0, uMaxDepth), 0.0, 1.0);
+  // Layer-encoded depth:
+  // Background meshes -> [0.04, 0.46], Foreground Hero/Companion -> [0.56, 0.98]
+  // Guarantees a sharp depth step wherever the hero overlaps bright sky or sun!
+  float packedDepth = uIsHero > 0.5
+    ? mix(0.98, 0.56, normDepth)
+    : mix(0.46, 0.04, normDepth);
+  gl_FragColor = vec4(n.x, n.y, packedDepth, 1.0);
+}
+`;
+
+export interface StoryRenderOutput {
+  beautyCanvas: HTMLCanvasElement;
+  gbufferCanvas: HTMLCanvasElement;
+}
+
 export class ThreeStoryRenderer {
   public readonly canvas: HTMLCanvasElement;
+  public readonly gbufferCanvas: HTMLCanvasElement;
+  private beautyCtx: CanvasRenderingContext2D;
+  private gbufferCtx: CanvasRenderingContext2D;
+
   private renderer: THREE.WebGLRenderer;
   private scene: THREE.Scene;
   private camera: THREE.PerspectiveCamera;
 
   private hero: ArticulatedFigure;
   private companion: ArticulatedFigure;
+  private customHero: LoadedCustomModel | null = null;
   private environments: CinemaEnvironments;
 
   private rimLight: THREE.DirectionalLight;
@@ -24,15 +64,23 @@ export class ThreeStoryRenderer {
   private fillLight: THREE.HemisphereLight;
   private fog: THREE.FogExp2;
 
+  private gbufferHeroMat: THREE.ShaderMaterial;
+  private gbufferBgMat: THREE.ShaderMaterial;
+
   private disposed = false;
 
   constructor() {
     this.canvas = document.createElement('canvas');
     this.canvas.width = 720;
     this.canvas.height = 406;
+    this.beautyCtx = this.canvas.getContext('2d', { alpha: false })!;
+
+    this.gbufferCanvas = document.createElement('canvas');
+    this.gbufferCanvas.width = 720;
+    this.gbufferCanvas.height = 406;
+    this.gbufferCtx = this.gbufferCanvas.getContext('2d', { alpha: false })!;
 
     this.renderer = new THREE.WebGLRenderer({
-      canvas: this.canvas,
       antialias: true,
       alpha: false,
       preserveDrawingBuffer: true,
@@ -48,7 +96,6 @@ export class ThreeStoryRenderer {
 
     this.camera = new THREE.PerspectiveCamera(44, 16 / 9, 0.1, 80);
 
-    // 3-Point Studio Backlight + Rim + Fill for strong Acerola ASCII contours
     this.rimLight = new THREE.DirectionalLight(0xffffff, 3.1);
     this.rimLight.position.set(0.5, 5.5, 8.0);
     this.scene.add(this.rimLight);
@@ -69,6 +116,39 @@ export class ThreeStoryRenderer {
     this.companion = new ArticulatedFigure(true);
     this.companion.root.visible = false;
     this.scene.add(this.companion.root);
+
+    this.gbufferHeroMat = new THREE.ShaderMaterial({
+      vertexShader: GBUFFER_VERT,
+      fragmentShader: GBUFFER_FRAG,
+      uniforms: {
+        uIsHero: { value: 1.0 },
+        uMaxDepth: { value: 24.0 },
+      },
+      side: THREE.DoubleSide,
+    });
+
+    this.gbufferBgMat = new THREE.ShaderMaterial({
+      vertexShader: GBUFFER_VERT,
+      fragmentShader: GBUFFER_FRAG,
+      uniforms: {
+        uIsHero: { value: 0.0 },
+        uMaxDepth: { value: 24.0 },
+      },
+      side: THREE.DoubleSide,
+    });
+  }
+
+  public setCustomHero(model: LoadedCustomModel | null): void {
+    if (this.customHero) {
+      this.scene.remove(this.customHero.root);
+    }
+    this.customHero = model;
+    if (model) {
+      this.hero.root.visible = false;
+      this.scene.add(model.root);
+    } else {
+      this.hero.root.visible = true;
+    }
   }
 
   public renderStoryFrame(
@@ -79,17 +159,25 @@ export class ThreeStoryRenderer {
     actProgress: number,
     frame: AudioFrame,
     speed = 1.0,
-  ): HTMLCanvasElement {
-    if (this.disposed) return this.canvas;
+  ): StoryRenderOutput {
+    if (this.disposed) {
+      return { beautyCanvas: this.canvas, gbufferCanvas: this.gbufferCanvas };
+    }
 
     const rw = Math.max(160, Math.min(720, width & ~1));
     const rh = Math.max(120, Math.min(720, height & ~1));
-    if (this.canvas.width !== rw || this.canvas.height !== rh) {
+    const dom = this.renderer.domElement;
+    if (dom.width !== rw || dom.height !== rh) {
       this.renderer.setSize(rw, rh, false);
+    }
+    if (this.canvas.width !== rw || this.canvas.height !== rh) {
+      this.canvas.width = rw;
+      this.canvas.height = rh;
+      this.gbufferCanvas.width = rw;
+      this.gbufferCanvas.height = rh;
     }
 
     const aspect = rw / Math.max(1, rh);
-    // Widen vertical FOV slightly in portrait 9:16 mode so wide wings/arms stay framed
     this.camera.fov = aspect < 0.8 ? 56 : aspect < 1.2 ? 48 : 42;
     this.camera.aspect = aspect;
     this.camera.updateProjectionMatrix();
@@ -98,15 +186,10 @@ export class ThreeStoryRenderer {
     const p = easeInOut(actProgress);
     const emotionalLift = Math.max(0, Math.min(1, frame.vocal * 0.55 + frame.energySmooth * 0.45));
 
-    // Subtle emotional light breathing (NOT beat strobe!)
     this.rimLight.intensity = (2.4 + act.sunIntensity * 1.4) * (0.9 + emotionalLift * 0.35);
     this.keyLight.intensity = (1.35 + act.sunIntensity * 0.7) * (0.9 + emotionalLift * 0.25);
 
     this.environments.update(act.environment, act.weather, t, p, act.sunIntensity);
-
-    // Position Hero & Companion thoughtfully inside each story world
-    this.hero.setWingsVisible(act.hasWings);
-    this.hero.root.rotation.set(0, 0, 0);
 
     let heroX = 0;
     let heroY = 0;
@@ -131,7 +214,6 @@ export class ThreeStoryRenderer {
         heroY = -0.65 + p * 0.65;
         heroZ = -1.5 + p * 1.5;
       } else {
-        // triumph / solitude at summit apex
         heroY = 0.0;
         heroZ = 0.2;
       }
@@ -146,10 +228,26 @@ export class ThreeStoryRenderer {
       heroZ = p * 0.8;
     }
 
-    this.hero.root.position.set(heroX, heroY, heroZ);
-    this.hero.updatePose(act.pose, t, actProgress, emotionalLift);
+    if (this.customHero) {
+      this.hero.root.visible = false;
+      this.customHero.root.position.set(heroX, heroY, heroZ);
+      this.customHero.root.rotation.set(
+        act.pose === 'fall' ? -0.65 : act.pose === 'fly-ascend' ? 0.2 : 0,
+        0,
+        0,
+      );
+      if (this.customHero.mixer) {
+        const clipDur = this.customHero.clips[0]?.duration || 2.0;
+        this.customHero.mixer.setTime((t % clipDur) || 0);
+      }
+    } else {
+      this.hero.root.visible = true;
+      this.hero.setWingsVisible(act.hasWings);
+      this.hero.root.rotation.set(0, 0, 0);
+      this.hero.root.position.set(heroX, heroY, heroZ);
+      this.hero.updatePose(act.pose, t, actProgress, emotionalLift);
+    }
 
-    // Companion positioning (e.g. rival/past figure left behind on steps or parting on cliff)
     this.companion.root.visible = act.hasCompanion;
     if (act.hasCompanion) {
       this.companion.setWingsVisible(false);
@@ -166,51 +264,73 @@ export class ThreeStoryRenderer {
       }
     }
 
-    // Cinema Camera Shots framing Hero + Environment Landmark
     const lookTarget = new THREE.Vector3(heroX, heroY + 1.25, heroZ + 0.8);
     const camPos = new THREE.Vector3();
 
     switch (act.camera) {
-      case 'side-tracking': {
+      case 'side-tracking':
         camPos.set(heroX + 3.6 - p * 0.5, heroY + 1.45, heroZ - 1.5);
         lookTarget.set(heroX, heroY + 1.15, heroZ + 0.6);
         break;
-      }
-      case 'low-angle-heroic': {
-        // Dramatic low angle looking upward past hero toward sun/summit
+      case 'low-angle-heroic':
         camPos.set(heroX + 1.1 - p * 0.6, heroY + 0.35, heroZ - 3.35 + p * 0.4);
         lookTarget.set(heroX, heroY + 1.75, heroZ + 2.5);
         break;
-      }
-      case 'closeup-reach': {
-        // Framing outstretched hand/head silhouette right against the radiant sun!
+      case 'closeup-reach':
         camPos.set(heroX - 1.35 + p * 0.45, heroY + 1.25, heroZ - 2.35 + p * 0.35);
         lookTarget.set(heroX + 0.15, heroY + 1.85, heroZ + 2.0);
         break;
-      }
-      case 'slowmo-fall': {
+      case 'slowmo-fall':
         camPos.set(heroX + 1.8, heroY + 2.1, heroZ - 3.2 - p * 1.2);
         lookTarget.set(heroX, heroY + 1.0, heroZ + 0.5);
         break;
-      }
-      case 'pullback-solitude': {
+      case 'pullback-solitude':
         camPos.set(heroX - 0.6 * p, heroY + 1.65 + p * 1.4, heroZ - 3.2 - p * 4.2);
         lookTarget.set(heroX, heroY + 1.25, heroZ + 1.5);
         break;
-      }
       case 'establishing-wide':
-      default: {
+      default:
         camPos.set(heroX + 1.4 - p * 1.2, heroY + 1.6, heroZ - 4.5 + p * 0.7);
         lookTarget.set(heroX, heroY + 1.4, heroZ + 2.2);
         break;
-      }
     }
 
     this.camera.position.copy(camPos);
     this.camera.lookAt(lookTarget);
 
+    // Pass 1: Beauty Render
     this.renderer.render(this.scene, this.camera);
-    return this.canvas;
+    this.beautyCtx.drawImage(dom, 0, 0, rw, rh);
+
+    // Pass 2: G-Buffer Render (View Normals + Layer-separated Depth)
+    const savedBg = this.scene.background;
+    const savedFog = this.scene.fog;
+    const savedMats: Array<{ mesh: THREE.Mesh; mat: THREE.Material | THREE.Material[] }> = [];
+
+    try {
+      this.scene.background = new THREE.Color(0x000000);
+      this.scene.fog = null;
+      this.scene.traverse((obj) => {
+        const mesh = obj as THREE.Mesh;
+        if (mesh.isMesh && mesh.visible) {
+          savedMats.push({ mesh, mat: mesh.material });
+          mesh.material = mesh.userData.isHero ? this.gbufferHeroMat : this.gbufferBgMat;
+        }
+      });
+      this.renderer.render(this.scene, this.camera);
+      this.gbufferCtx.drawImage(dom, 0, 0, rw, rh);
+    } finally {
+      for (const entry of savedMats) {
+        entry.mesh.material = entry.mat;
+      }
+      this.scene.background = savedBg;
+      this.scene.fog = savedFog;
+    }
+
+    return {
+      beautyCanvas: this.canvas,
+      gbufferCanvas: this.gbufferCanvas,
+    };
   }
 
   public dispose(): void {
@@ -219,6 +339,8 @@ export class ThreeStoryRenderer {
     this.hero.dispose();
     this.companion.dispose();
     this.environments.dispose();
+    this.gbufferHeroMat.dispose();
+    this.gbufferBgMat.dispose();
     this.renderer.dispose();
     const gl = this.renderer.getContext();
     const ext = gl.getExtension('WEBGL_lose_context');

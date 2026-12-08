@@ -19,6 +19,46 @@ import {
 } from './shaders/scenes.ts';
 
 export type AsciiRenderMode = 'pro-edge-shape' | 'shape-6d' | 'classic-luma';
+export type LayerStyleId =
+  | 'anime-split'
+  | 'pure-lines'
+  | 'atkinson-dither'
+  | 'unified';
+
+/**
+ * Pure reference helper mirroring the GPU temporal hysteresis decision
+ * (IFAKA/ascii-shader "typist with memory") for deterministic unit testing.
+ */
+export function selectGlyphWithHysteresis(
+  prevIdx: number,
+  prevError: number,
+  bestIdx: number,
+  bestError: number,
+  stability: number,
+  edgeChanged = false,
+): number {
+  if (prevIdx < 0 || edgeChanged || stability <= 0) return bestIdx;
+  const margin = stability * 0.22;
+  return bestError + margin < prevError ? bestIdx : prevIdx;
+}
+
+export function computeCellFlickerRate(sequence: number[][]): number {
+  if (sequence.length < 3 || sequence[0].length === 0) return 0;
+  let flips = 0;
+  let total = 0;
+  for (let t = 1; t < sequence.length - 1; t++) {
+    const prev = sequence[t - 1];
+    const cur = sequence[t];
+    const next = sequence[t + 1];
+    for (let i = 0; i < cur.length; i++) {
+      total++;
+      if (prev[i] === next[i] && cur[i] !== prev[i]) {
+        flips++;
+      }
+    }
+  }
+  return total > 0 ? flips / total : 0;
+}
 
 export interface PipelineRenderParams {
   width: number;
@@ -35,6 +75,9 @@ export interface PipelineRenderParams {
   themeId: ThemeId;
   charsetId: CharsetId;
   asciiMode: AsciiRenderMode;
+  layerStyle: LayerStyleId;
+  stability: number;
+  dualTone: number;
   contrast: number;
   edgeDetail: number;
   trails: number;
@@ -55,11 +98,15 @@ export interface ExternalCanvasRenderParams {
   frame: AudioFrame;
   sourceCanvasA: HTMLCanvasElement;
   sourceCanvasB?: HTMLCanvasElement | null;
+  gbufferCanvas?: HTMLCanvasElement | null;
   transitionProgress?: number;
   transitionType?: TransitionType;
   themeId: ThemeId;
   charsetId: CharsetId;
   asciiMode: AsciiRenderMode;
+  layerStyle: LayerStyleId;
+  stability: number;
+  dualTone: number;
   contrast: number;
   edgeDetail: number;
   trails: number;
@@ -79,7 +126,6 @@ void main() {
 }
 `;
 
-// Converts external Three.js RGB render into pipeline's internal (lum, colorPos, edgeHint) FBO format
 const STORY_IMPORT_FRAG = `#version 300 es
 precision highp float;
 in vec2 vUv;
@@ -105,7 +151,7 @@ uniform sampler2D uSceneA;
 uniform sampler2D uSceneB;
 uniform sampler2D uPrevFb;
 uniform float uMixB;
-uniform int uTransType; // 0=crossfade, 1=radial, 2=scanline, 3=dissolve
+uniform int uTransType;
 uniform float uTrails;
 uniform float uEnergy;
 uniform float uKick;
@@ -148,20 +194,33 @@ void main() {
 }
 `;
 
-const ASCII_FRAG = `#version 300 es
+// Pass 3A: Per-Cell MRT Solver (cols x rows)
+// Combines Acerola 5-tap edge voting (G-Buffer Depth + View Normals + Luma),
+// Alex Harri 6D shape vectors, IFAKA temporal glyph hysteresis,
+// Amir-Abushanab dual-tone FG/BG fitting, and multi-layer styles.
+const CELL_SOLVER_FRAG = `#version 300 es
 precision highp float;
 in vec2 vUv;
-out vec4 fragColor;
+
+layout(location = 0) out vec4 outGlyph;   // (col/32, row/2, error, flags: bit0=edge, bit1=isHero)
+layout(location = 1) out vec4 outFgColor; // (fgR, fgG, fgB, inkStrength)
+layout(location = 2) out vec4 outBgColor; // (bgR, bgG, bgB, 1.0)
 
 uniform sampler2D uSceneTex;
-uniform sampler2D uAtlasTex;
+uniform sampler2D uGBufTex;
+uniform sampler2D uPrevGlyphTex;
 uniform sampler2D uShapeTex;
 uniform sampler2D uLutTex;
 
 uniform vec2 uGridSize;
 uniform vec2 uSceneTexel;
 uniform int uRampCount;
-uniform int uAsciiMode;
+uniform int uAsciiMode;     // 0=pro-edge-shape, 1=shape-6d, 2=classic-luma
+uniform int uLayerStyle;    // 0=anime-split, 1=pure-lines, 2=atkinson-dither, 3=unified
+uniform int uHasGBuffer;
+uniform int uHasPrevGlyph;
+uniform float uStability;   // 0..1 temporal hysteresis strength
+uniform float uDualTone;    // 0..1 FG/BG cell color fitting strength
 uniform float uContrast;
 uniform float uEdgeDetail;
 uniform int uIsLightMode;
@@ -173,28 +232,90 @@ uniform float uTime;
 
 const float MAX_RAMP_F = 32.0;
 
-float bayer4(vec2 p) {
-  vec2 c = floor(mod(p, 4.0));
-  int idx = int(c.x) + int(c.y) * 4;
-  float m[16] = float[16](
-     0.0,  8.0,  2.0, 10.0,
-    12.0,  4.0, 14.0,  6.0,
-     3.0, 11.0,  1.0,  9.0,
-    15.0,  7.0, 13.0,  5.0
-  );
-  return (m[idx] / 16.0) - 0.5;
+float bayer8(vec2 p) {
+  vec2 c = floor(mod(p, 8.0));
+  int x = int(c.x);
+  int y = int(c.y);
+  // Recursive 8x8 Bayer threshold approximation via bit-interleaving
+  float v = 0.0;
+  float scale = 0.5;
+  for (int b = 2; b >= 0; b--) {
+    int bx = (x >> b) & 1;
+    int by = (y >> b) & 1;
+    int cell = (by << 1) | (bx ^ by);
+    float m = cell == 0 ? 0.0 : cell == 1 ? 2.0 : cell == 2 ? 3.0 : 1.0;
+    v += m * scale;
+    scale *= 0.25;
+  }
+  return clamp(v / 1.3333, 0.0, 1.0) - 0.5;
 }
 
 float sampleLumAt(vec2 uv) {
   return texture(uSceneTex, clamp(uv, 0.0, 1.0)).r;
 }
 
-void main() {
-  vec2 gridPos = vUv * uGridSize;
-  vec2 cellId = floor(gridPos);
-  vec2 cellLocal = fract(gridPos);
+// Computes multi-channel gradient (Luma + G-Buffer Depth + G-Buffer View Normals)
+vec3 computeEdgeGrad(vec2 uv, vec2 stepUv) {
+  float tl = sampleLumAt(uv + vec2(-stepUv.x,  stepUv.y));
+  float tc = sampleLumAt(uv + vec2(      0.0,  stepUv.y));
+  float tr = sampleLumAt(uv + vec2( stepUv.x,  stepUv.y));
+  float ml = sampleLumAt(uv + vec2(-stepUv.x,       0.0));
+  float mr = sampleLumAt(uv + vec2( stepUv.x,       0.0));
+  float bl = sampleLumAt(uv + vec2(-stepUv.x, -stepUv.y));
+  float bc = sampleLumAt(uv + vec2(      0.0, -stepUv.y));
+  float br = sampleLumAt(uv + vec2( stepUv.x, -stepUv.y));
 
+  float gx = (-tl - 2.0 * ml - bl + tr + 2.0 * mr + br) * 0.42;
+  float gy = ( tl + 2.0 * tc + tr - bl - 2.0 * bc - br) * 0.42;
+
+  if (uHasGBuffer == 1) {
+    vec3 gtl = texture(uGBufTex, clamp(uv + vec2(-stepUv.x,  stepUv.y), 0.0, 1.0)).rgb;
+    vec3 gtc = texture(uGBufTex, clamp(uv + vec2(      0.0,  stepUv.y), 0.0, 1.0)).rgb;
+    vec3 gtr = texture(uGBufTex, clamp(uv + vec2( stepUv.x,  stepUv.y), 0.0, 1.0)).rgb;
+    vec3 gml = texture(uGBufTex, clamp(uv + vec2(-stepUv.x,       0.0), 0.0, 1.0)).rgb;
+    vec3 gmr = texture(uGBufTex, clamp(uv + vec2( stepUv.x,       0.0), 0.0, 1.0)).rgb;
+    vec3 gbl = texture(uGBufTex, clamp(uv + vec2(-stepUv.x, -stepUv.y), 0.0, 1.0)).rgb;
+    vec3 gbc = texture(uGBufTex, clamp(uv + vec2(      0.0, -stepUv.y), 0.0, 1.0)).rgb;
+    vec3 gbr = texture(uGBufTex, clamp(uv + vec2( stepUv.x, -stepUv.y), 0.0, 1.0)).rgb;
+
+    // Depth silhouette edges (B channel has guaranteed >= 0.10 jump between Hero & Sun/BG)
+    float dgx = (-gtl.b - 2.0 * gml.b - gbl.b + gtr.b + 2.0 * gmr.b + gbr.b) * 1.45;
+    float dgy = ( gtl.b + 2.0 * gtc.b + gtr.b - gbl.b - 2.0 * gbc.b - gbr.b) * 1.45;
+
+    // Surface normal crease edges (R=nx, G=ny)
+    float ngx = (-gtl.r - 2.0 * gml.r - gbl.r + gtr.r + 2.0 * gmr.r + gbr.r) * 0.65;
+    float ngy = ( gtl.g + 2.0 * gtc.g + gtr.g - gbl.g - 2.0 * gbc.g - gbr.g) * 0.65;
+
+    // Pick strongest structural edge gradient while preserving sign direction
+    float lumaMag = length(vec2(gx, gy));
+    float depthMag = length(vec2(dgx, dgy));
+    float normMag = length(vec2(ngx, ngy));
+
+    vec2 winGrad = vec2(gx, gy);
+    if (depthMag >= lumaMag && depthMag >= normMag) {
+      winGrad = vec2(dgx, dgy);
+    } else if (normMag > lumaMag) {
+      winGrad = vec2(ngx, ngy);
+    }
+    return vec3(winGrad, max(lumaMag, max(depthMag, normMag)));
+  }
+
+  return vec3(gx, gy, length(vec2(gx, gy)));
+}
+
+float evalShapeError(int k, vec3 targetA, vec3 targetB) {
+  float u = (float(k) + 0.5) / MAX_RAMP_F;
+  vec4 svA = texture(uShapeTex, vec2(u, 0.25));
+  vec4 svB = texture(uShapeTex, vec2(u, 0.75));
+  vec3 dA = targetA - svA.rgb;
+  vec3 dB = targetB - svB.rgb;
+  return dot(dA, dA) + dot(dB, dB);
+}
+
+void main() {
+  vec2 cellId = floor(vUv * uGridSize);
   vec2 sampleCellId = cellId;
+
   if (uGlitch > 0.5 && uSnare > 0.48) {
     float rowH = fract(sin(cellId.y * 91.7 + floor(uTime * 28.0) * 17.3) * 43758.5453);
     if (rowH > 0.90) {
@@ -211,6 +332,14 @@ void main() {
   float colorPos = centerSample.g;
   float sceneEdgeHint = centerSample.b;
 
+  // Determine Foreground Hero vs Background layer from G-Buffer depth
+  bool isHero = false;
+  if (uHasGBuffer == 1) {
+    float gDepth = texture(uGBufTex, clamp(cellCenterUv, 0.0, 1.0)).b;
+    isHero = gDepth > 0.51;
+  }
+
+  // 1. Sample 6 staggered sub-regions (Alex Harri 6D shape vector)
   vec2 s0 = vec2(0.28, 1.0 - 0.22);
   vec2 s1 = vec2(0.72, 1.0 - 0.16);
   vec2 s2 = vec2(0.28, 1.0 - 0.54);
@@ -225,82 +354,200 @@ void main() {
   float v4 = sampleLumAt(cellUvBase + cellUvSize * s4);
   float v5 = sampleLumAt(cellUvBase + cellUvSize * s5);
 
-  float expP = max(1.0, uContrast);
   float maxV = max(max(v0, v1), max(max(v2, v3), max(v4, v5)));
   float minV = min(min(v0, v1), min(min(v2, v3), min(v4, v5)));
-
-  float c0 = pow(clamp(v0, 0.0, 1.0), expP);
-  float c1 = pow(clamp(v1, 0.0, 1.0), expP);
-  float c2 = pow(clamp(v2, 0.0, 1.0), expP);
-  float c3 = pow(clamp(v3, 0.0, 1.0), expP);
-  float c4 = pow(clamp(v4, 0.0, 1.0), expP);
-  float c5 = pow(clamp(v5, 0.0, 1.0), expP);
-
-  float avgC = (c0 + c1 + c2 + c3 + c4 + c5) / 6.0;
   float avgRaw = (v0 + v1 + v2 + v3 + v4 + v5 + centerLum) / 7.0;
 
-  vec2 stepUv = max(uSceneTexel * 2.0, cellUvSize * 0.45);
-  float tl = sampleLumAt(cellCenterUv + vec2(-stepUv.x,  stepUv.y));
-  float tc = sampleLumAt(cellCenterUv + vec2(      0.0,  stepUv.y));
-  float tr = sampleLumAt(cellCenterUv + vec2( stepUv.x,  stepUv.y));
-  float ml = sampleLumAt(cellCenterUv + vec2(-stepUv.x,       0.0));
-  float mr = sampleLumAt(cellCenterUv + vec2( stepUv.x,       0.0));
-  float bl = sampleLumAt(cellCenterUv + vec2(-stepUv.x, -stepUv.y));
-  float bc = sampleLumAt(cellCenterUv + vec2(      0.0, -stepUv.y));
-  float br = sampleLumAt(cellCenterUv + vec2( stepUv.x, -stepUv.y));
+  // Contrast exponentiation (softer on BG in anime-split mode so hero stands out cleanly)
+  float layerContrast = (uLayerStyle == 0 && uHasGBuffer == 1 && !isHero)
+    ? max(1.0, uContrast * 0.75)
+    : max(1.0, uContrast);
 
-  float gx = -tl - 2.0 * ml - bl + tr + 2.0 * mr + br;
-  float gy =  tl + 2.0 * tc + tr - bl - 2.0 * bc - br;
-  float edgeMag = length(vec2(gx, gy)) * 0.45 + sceneEdgeHint * 0.28 * (maxV - minV + 0.25);
+  float c0 = pow(clamp(v0, 0.0, 1.0), layerContrast);
+  float c1 = pow(clamp(v1, 0.0, 1.0), layerContrast);
+  float c2 = pow(clamp(v2, 0.0, 1.0), layerContrast);
+  float c3 = pow(clamp(v3, 0.0, 1.0), layerContrast);
+  float c4 = pow(clamp(v4, 0.0, 1.0), layerContrast);
+  float c5 = pow(clamp(v5, 0.0, 1.0), layerContrast);
+  float avgC = (c0 + c1 + c2 + c3 + c4 + c5) / 6.0;
 
-  float edgeThreshold = mix(0.62, 0.17, clamp(uEdgeDetail, 0.0, 1.0));
-  bool useEdgeGlyph = (uAsciiMode == 0) && (uEdgeDetail > 0.02) && (edgeMag > edgeThreshold) && (maxV > 0.08);
+  // 2. Acerola 5-Tap Multi-Sample Edge-Angle Voting inside the cell
+  vec2 stepUv = max(uSceneTexel * 1.5, cellUvSize * 0.35);
+  float votePipe = 0.0;
+  float voteDash = 0.0;
+  float voteSlash = 0.0;
+  float voteBack = 0.0;
+  float maxEdgeMag = 0.0;
 
-  int atlasCol = 0;
-  int atlasRow = 1;
+  vec2 tapOffsets[5] = vec2[5](
+    vec2(0.0, 0.0),
+    vec2(-0.22,  0.22),
+    vec2( 0.22,  0.22),
+    vec2(-0.22, -0.22),
+    vec2( 0.22, -0.22)
+  );
+
+  for (int t = 0; t < 5; t++) {
+    vec3 eg = computeEdgeGrad(cellCenterUv + tapOffsets[t] * cellUvSize, stepUv);
+    maxEdgeMag = max(maxEdgeMag, eg.z);
+    if (eg.z > 0.14) {
+      float agx = abs(eg.x);
+      float agy = abs(eg.y);
+      if (agx > agy * 2.05) {
+        votePipe += eg.z;
+      } else if (agy > agx * 2.05) {
+        voteDash += eg.z;
+      } else if ((eg.x * eg.y) < 0.0) {
+        voteSlash += eg.z;
+      } else {
+        voteBack += eg.z;
+      }
+    }
+  }
+
+  float totalVotes = votePipe + voteDash + voteSlash + voteBack;
+  float edgePower = maxEdgeMag + sceneEdgeHint * 0.2 * (maxV - minV + 0.15);
+  float baseThresh = mix(0.68, 0.18, clamp(uEdgeDetail, 0.0, 1.0));
+  if (uLayerStyle == 1) baseThresh *= 0.78; // pure-lines favors structural lines
+
+  bool useEdgeGlyph =
+    (uAsciiMode == 0) &&
+    (uEdgeDetail > 0.02) &&
+    (edgePower > baseThresh) &&
+    (totalVotes > 0.2) &&
+    (maxV > 0.05 || (uHasGBuffer == 1 && isHero));
+
+  int chosenCol = 0;
+  int chosenRow = 1;
+  float chosenErr = 0.0;
 
   if (useEdgeGlyph) {
-    atlasRow = 0;
-    if (abs(gx) > abs(gy) * 2.1) {
-      atlasCol = 1; // '|'
-    } else if (abs(gy) > abs(gx) * 2.1) {
-      atlasCol = 2; // '-'
-    } else if ((gx * gy) < 0.0) {
-      atlasCol = 3; // '/'
-    } else {
-      atlasCol = 4; // '\'
-    }
-  } else if (uAsciiMode <= 1) {
-    atlasRow = 1;
-    if (avgRaw < 0.025 && maxV < 0.05) {
-      atlasCol = 0;
-    } else {
-      float bestDist = 1e9;
-      int bestIdx = 0;
-      float dither = bayer4(cellId) * 0.035;
-      vec3 targetA = clamp(vec3(c0, c1, c2) + dither, 0.0, 1.0);
-      vec3 targetB = clamp(vec3(c3, c4, c5) + dither, 0.0, 1.0);
-
-      for (int k = 0; k < 32; k++) {
-        if (k >= uRampCount) break;
-        float u = (float(k) + 0.5) / MAX_RAMP_F;
-        vec4 svA = texture(uShapeTex, vec2(u, 0.25));
-        vec4 svB = texture(uShapeTex, vec2(u, 0.75));
-        vec3 dA = targetA - svA.rgb;
-        vec3 dB = targetB - svB.rgb;
-        float dist = dot(dA, dA) + dot(dB, dB);
-        if (dist < bestDist) {
-          bestDist = dist;
-          bestIdx = k;
-        }
-      }
-      atlasCol = bestIdx;
-    }
+    chosenRow = 0;
+    float bestV = votePipe;
+    chosenCol = 1; // '|'
+    if (voteDash > bestV) { bestV = voteDash; chosenCol = 2; } // '-'
+    if (voteSlash > bestV) { bestV = voteSlash; chosenCol = 3; } // '/'
+    if (voteBack > bestV) { bestV = voteBack; chosenCol = 4; } // '\'
+    chosenErr = 0.0;
   } else {
-    atlasRow = 1;
-    float lumDith = clamp(pow(avgRaw, expP * 0.85) + bayer4(cellId) * 0.05, 0.0, 1.0);
-    atlasCol = int(round(lumDith * float(max(1, uRampCount - 1))));
+    chosenRow = 1;
+
+    if (uLayerStyle == 1) {
+      // Pure Line Art (IFAKA): sparse stipple marks only in bright areas, clean calm void elsewhere
+      float dither = bayer8(cellId);
+      float markThresh = isHero ? 0.22 : 0.42;
+      if (avgRaw + dither * 0.16 < markThresh) {
+        chosenCol = 0;
+      } else {
+        int maxSparse = min(max(1, uRampCount - 1), isHero ? 5 : 3);
+        chosenCol = clamp(int(round(avgC * float(maxSparse))), 1, maxSparse);
+      }
+    } else if (uLayerStyle == 2) {
+      // Atkinson / Bayer 8x8 Dither (Codeptor/glyph aesthetic)
+      float dither = bayer8(cellId);
+      float q = clamp(pow(avgRaw, layerContrast * 0.85) + dither * 0.36, 0.0, 1.0);
+      chosenCol = int(round(q * float(max(1, uRampCount - 1))));
+    } else if (uAsciiMode <= 1) {
+      // Alex Harri 6D Shape-Vector matching
+      if (avgRaw < 0.022 && maxV < 0.045) {
+        chosenCol = 0;
+        chosenErr = 0.0;
+      } else {
+        float dither = bayer8(cellId) * (uLayerStyle == 0 && !isHero ? 0.08 : 0.035);
+        float bgScale = (uLayerStyle == 0 && uHasGBuffer == 1 && !isHero) ? 0.72 : 1.0;
+        vec3 targetA = clamp(vec3(c0, c1, c2) * bgScale + dither, 0.0, 1.0);
+        vec3 targetB = clamp(vec3(c3, c4, c5) * bgScale + dither, 0.0, 1.0);
+
+        float bestDist = 1e9;
+        int bestIdx = 0;
+        for (int k = 0; k < 32; k++) {
+          if (k >= uRampCount) break;
+          float dist = evalShapeError(k, targetA, targetB);
+          if (dist < bestDist) {
+            bestDist = dist;
+            bestIdx = k;
+          }
+        }
+
+        // IFAKA Temporal Hysteresis ("Typist with Memory")
+        if (uHasPrevGlyph == 1 && uStability > 0.01) {
+          vec4 prev = texture(uPrevGlyphTex, vUv);
+          int prevCol = int(round(prev.r * MAX_RAMP_F));
+          int prevRow = int(round(prev.g * 2.0));
+          bool prevWasEdge = prev.a > 0.45 && prev.a < 0.75;
+          if (prevRow == 1 && !prevWasEdge && prevCol >= 0 && prevCol < uRampCount) {
+            float prevDist = evalShapeError(prevCol, targetA, targetB);
+            if (bestDist + uStability * 0.22 >= prevDist) {
+              bestIdx = prevCol;
+              bestDist = prevDist;
+            }
+          }
+        }
+
+        chosenCol = bestIdx;
+        chosenErr = clamp(bestDist, 0.0, 1.0);
+      }
+    } else {
+      // Classic luma ramp
+      float lumDith = clamp(pow(avgRaw, layerContrast * 0.85) + bayer8(cellId) * 0.05, 0.0, 1.0);
+      chosenCol = int(round(lumDith * float(max(1, uRampCount - 1))));
+    }
   }
+
+  // 3. Dual-Tone FG/BG Cell Color Fitting (Amir-Abushanab/ascii-fx)
+  float highLum = max(max(v0, v1), max(v2, max(v3, max(v4, v5))));
+  float lowLum = min(min(v0, v1), min(min(v2, v3), min(v4, v5)));
+
+  float fgLutU = clamp(colorPos * 0.65 + max(avgC, highLum) * 0.35, 0.0, 1.0);
+  vec3 fgRgb = texture(uLutTex, vec2(fgLutU, 0.5)).rgb;
+  if (useEdgeGlyph) {
+    fgRgb = mix(fgRgb, uEdgeAccent, isHero ? 0.85 : 0.65);
+  }
+
+  vec3 localBgTone = texture(uLutTex, vec2(clamp(lowLum * 0.7, 0.0, 1.0), 0.5)).rgb;
+  float bgMixAmt = uDualTone * clamp(lowLum * 0.55, 0.0, 0.48) * (uIsLightMode == 1 ? 0.25 : 0.65);
+  vec3 bgRgb = mix(uBgColor, localBgTone, bgMixAmt);
+
+  float inkStrength = uIsLightMode == 1
+    ? clamp(0.45 + avgRaw * 0.55 + (useEdgeGlyph ? 0.38 : 0.0), 0.0, 1.0)
+    : clamp((isHero ? 0.48 : 0.28) + avgRaw * 0.72 + (useEdgeGlyph ? 0.42 : 0.0), 0.0, 1.0);
+
+  if (uLayerStyle == 0 && uHasGBuffer == 1 && !isHero && !useEdgeGlyph) {
+    inkStrength *= 0.72; // Calmer background contrast in Anime Split mode
+  }
+
+  float flagVal = (useEdgeGlyph ? 0.5 : 0.0) + (isHero ? 0.25 : 0.0);
+  outGlyph = vec4(float(chosenCol) / MAX_RAMP_F, float(chosenRow) / 2.0, chosenErr, flagVal);
+  outFgColor = vec4(fgRgb, inkStrength);
+  outBgColor = vec4(bgRgb, 1.0);
+}
+`;
+
+// Pass 3B: Full-Resolution Crisp Glyph Rasterizer
+const ASCII_RASTER_FRAG = `#version 300 es
+precision highp float;
+in vec2 vUv;
+out vec4 fragColor;
+
+uniform sampler2D uGlyphTex;
+uniform sampler2D uFgTex;
+uniform sampler2D uBgTex;
+uniform sampler2D uAtlasTex;
+uniform vec2 uGridSize;
+
+const float MAX_RAMP_F = 32.0;
+
+void main() {
+  vec2 gridPos = vUv * uGridSize;
+  vec2 cellUv = (floor(gridPos) + 0.5) / uGridSize;
+  vec2 cellLocal = fract(gridPos);
+
+  vec4 gInfo = texture(uGlyphTex, cellUv);
+  vec4 fg = texture(uFgTex, cellUv);
+  vec3 bg = texture(uBgTex, cellUv).rgb;
+
+  int atlasCol = int(round(gInfo.r * MAX_RAMP_F));
+  int atlasRow = int(round(gInfo.g * 2.0));
 
   vec2 cellTopDown = vec2(cellLocal.x, 1.0 - cellLocal.y);
   vec2 insetUv = clamp(cellTopDown, 0.02, 0.98);
@@ -310,18 +557,7 @@ void main() {
   );
   float glyphAlpha = texture(uAtlasTex, atlasUv).a;
 
-  float lutU = clamp(colorPos * 0.72 + avgC * 0.28, 0.0, 1.0);
-  vec3 glyphColor = texture(uLutTex, vec2(lutU, 0.5)).rgb;
-
-  if (useEdgeGlyph) {
-    glyphColor = mix(glyphColor, uEdgeAccent, 0.75);
-  }
-
-  float inkStrength = uIsLightMode == 1
-    ? glyphAlpha * clamp(0.42 + avgRaw * 0.58 + (useEdgeGlyph ? 0.35 : 0.0), 0.0, 1.0)
-    : glyphAlpha * clamp(0.32 + avgRaw * 0.78 + (useEdgeGlyph ? 0.42 : 0.0), 0.0, 1.0);
-
-  vec3 finalRgb = mix(uBgColor, glyphColor, inkStrength);
+  vec3 finalRgb = mix(bg, fg.rgb, glyphAlpha * fg.a);
   fragColor = vec4(finalRgb, 1.0);
 }
 `;
@@ -417,6 +653,15 @@ interface FboTarget {
   height: number;
 }
 
+interface CellMrtTarget {
+  fbo: WebGLFramebuffer;
+  glyphTex: WebGLTexture;
+  fgTex: WebGLTexture;
+  bgTex: WebGLTexture;
+  width: number;
+  height: number;
+}
+
 function compileShader(
   gl: WebGL2RenderingContext,
   type: number,
@@ -465,7 +710,8 @@ export class WebGLAsciiEngine {
   private scenePrograms = new Map<CinemaSceneId, WebGLProgram>();
   private storyImportProg: WebGLProgram;
   private feedbackProg: WebGLProgram;
-  private asciiProg: WebGLProgram;
+  private cellSolverProg: WebGLProgram;
+  private asciiRasterProg: WebGLProgram;
   private blurProg: WebGLProgram;
   private compositeProg: WebGLProgram;
 
@@ -474,6 +720,10 @@ export class WebGLAsciiEngine {
   private fboFb: [FboTarget | null, FboTarget | null] = [null, null];
   private fbReadIdx = 0;
   private fbValid = false;
+
+  private cellMrt: [CellMrtTarget | null, CellMrtTarget | null] = [null, null];
+  private cellReadIdx = 0;
+  private cellStateValid = false;
 
   private fboAscii: FboTarget | null = null;
   private fboBloomA: FboTarget | null = null;
@@ -484,6 +734,7 @@ export class WebGLAsciiEngine {
 
   private storyTexA: WebGLTexture;
   private storyTexB: WebGLTexture;
+  private gbufTex: WebGLTexture;
 
   private atlasTex: WebGLTexture;
   private shapeTex: WebGLTexture;
@@ -533,13 +784,15 @@ export class WebGLAsciiEngine {
 
     this.storyImportProg = createProgram(gl, FULLSCREEN_VERT, STORY_IMPORT_FRAG);
     this.feedbackProg = createProgram(gl, FULLSCREEN_VERT, FEEDBACK_FRAG);
-    this.asciiProg = createProgram(gl, FULLSCREEN_VERT, ASCII_FRAG);
+    this.cellSolverProg = createProgram(gl, FULLSCREEN_VERT, CELL_SOLVER_FRAG);
+    this.asciiRasterProg = createProgram(gl, FULLSCREEN_VERT, ASCII_RASTER_FRAG);
     this.blurProg = createProgram(gl, FULLSCREEN_VERT, BLUR_FRAG);
     this.compositeProg = createProgram(gl, FULLSCREEN_VERT, COMPOSITE_FRAG);
 
     this.audioTex = this.createEmptyTex(64, 64, gl.R8, gl.RED, gl.LINEAR);
     this.storyTexA = this.createEmptyTex(1, 1, gl.RGBA8, gl.RGBA, gl.LINEAR);
     this.storyTexB = this.createEmptyTex(1, 1, gl.RGBA8, gl.RGBA, gl.LINEAR);
+    this.gbufTex = this.createEmptyTex(1, 1, gl.RGBA8, gl.RGBA, gl.LINEAR);
     this.atlasTex = this.createEmptyTex(1, 1, gl.RGBA8, gl.RGBA, gl.LINEAR);
     this.shapeTex = this.createEmptyTex(MAX_RAMP_GLYPHS, 2, gl.RGBA8, gl.RGBA, gl.NEAREST);
     this.lutTex = this.createEmptyTex(64, 1, gl.RGBA8, gl.RGBA, gl.LINEAR);
@@ -588,6 +841,43 @@ export class WebGLAsciiEngine {
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
 
     return { fbo, tex, width: w, height: h };
+  }
+
+  private ensureCellMrt(
+    existing: CellMrtTarget | null,
+    cols: number,
+    rows: number,
+  ): CellMrtTarget {
+    const gl = this.gl;
+    const w = Math.max(8, cols);
+    const h = Math.max(8, rows);
+    if (existing && existing.width === w && existing.height === h) {
+      return existing;
+    }
+    if (existing) {
+      gl.deleteFramebuffer(existing.fbo);
+      gl.deleteTexture(existing.glyphTex);
+      gl.deleteTexture(existing.fgTex);
+      gl.deleteTexture(existing.bgTex);
+    }
+
+    const glyphTex = this.createEmptyTex(w, h, gl.RGBA8, gl.RGBA, gl.NEAREST);
+    const fgTex = this.createEmptyTex(w, h, gl.RGBA8, gl.RGBA, gl.NEAREST);
+    const bgTex = this.createEmptyTex(w, h, gl.RGBA8, gl.RGBA, gl.NEAREST);
+    const fbo = gl.createFramebuffer()!;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, glyphTex, 0);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT1, gl.TEXTURE_2D, fgTex, 0);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT2, gl.TEXTURE_2D, bgTex, 0);
+    gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1, gl.COLOR_ATTACHMENT2]);
+    const status = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    if (status !== gl.FRAMEBUFFER_COMPLETE) {
+      throw new Error(`Cell MRT FBO incomplete: status ${status}`);
+    }
+
+    this.cellStateValid = false;
+    return { fbo, glyphTex, fgTex, bgTex, width: w, height: h };
   }
 
   private getSceneProgram(sceneId: CinemaSceneId): WebGLProgram {
@@ -691,6 +981,7 @@ export class WebGLAsciiEngine {
 
   public resetFeedback(): void {
     this.fbValid = false;
+    this.cellStateValid = false;
   }
 
   private renderScenePass(
@@ -762,12 +1053,16 @@ export class WebGLAsciiEngine {
     rows: number;
     time: number;
     frame: AudioFrame;
+    hasGBuffer: boolean;
     isTransitioning: boolean;
     transitionProgress: number;
     transitionType: TransitionType;
     themeId: ThemeId;
     charsetId: CharsetId;
     asciiMode: AsciiRenderMode;
+    layerStyle: LayerStyleId;
+    stability: number;
+    dualTone: number;
     contrast: number;
     edgeDetail: number;
     trails: number;
@@ -826,57 +1121,102 @@ export class WebGLAsciiEngine {
     this.fbReadIdx = writeIdx;
     this.fbValid = true;
 
-    // Pass 3: Acerola Edge + Alex Harri 6D Shape-Vector ASCII Shader
+    // Pass 3A: Per-Cell MRT Solver (cols x rows)
     const theme = THEMES[opts.themeId];
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboAscii!.fbo);
-    gl.viewport(0, 0, this.fboAscii!.width, this.fboAscii!.height);
-    gl.useProgram(this.asciiProg);
+    const cellWriteIdx = 1 - this.cellReadIdx;
+    const prevCell = this.cellMrt[this.cellReadIdx]!;
+    const writeCell = this.cellMrt[cellWriteIdx]!;
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, writeCell.fbo);
+    gl.viewport(0, 0, writeCell.width, writeCell.height);
+    gl.useProgram(this.cellSolverProg);
 
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, writeTarget.tex);
-    gl.uniform1i(gl.getUniformLocation(this.asciiProg, 'uSceneTex'), 0);
+    gl.uniform1i(gl.getUniformLocation(this.cellSolverProg, 'uSceneTex'), 0);
 
     gl.activeTexture(gl.TEXTURE1);
-    gl.bindTexture(gl.TEXTURE_2D, this.atlasTex);
-    gl.uniform1i(gl.getUniformLocation(this.asciiProg, 'uAtlasTex'), 1);
+    gl.bindTexture(gl.TEXTURE_2D, this.gbufTex);
+    gl.uniform1i(gl.getUniformLocation(this.cellSolverProg, 'uGBufTex'), 1);
 
     gl.activeTexture(gl.TEXTURE2);
-    gl.bindTexture(gl.TEXTURE_2D, this.shapeTex);
-    gl.uniform1i(gl.getUniformLocation(this.asciiProg, 'uShapeTex'), 2);
+    gl.bindTexture(gl.TEXTURE_2D, prevCell.glyphTex);
+    gl.uniform1i(gl.getUniformLocation(this.cellSolverProg, 'uPrevGlyphTex'), 2);
 
     gl.activeTexture(gl.TEXTURE3);
+    gl.bindTexture(gl.TEXTURE_2D, this.shapeTex);
+    gl.uniform1i(gl.getUniformLocation(this.cellSolverProg, 'uShapeTex'), 3);
+
+    gl.activeTexture(gl.TEXTURE4);
     gl.bindTexture(gl.TEXTURE_2D, this.lutTex);
-    gl.uniform1i(gl.getUniformLocation(this.asciiProg, 'uLutTex'), 3);
+    gl.uniform1i(gl.getUniformLocation(this.cellSolverProg, 'uLutTex'), 4);
 
     const modeMap: Record<AsciiRenderMode, number> = {
       'pro-edge-shape': 0,
       'shape-6d': 1,
       'classic-luma': 2,
     };
+    const layerMap: Record<LayerStyleId, number> = {
+      'anime-split': 0,
+      'pure-lines': 1,
+      'atkinson-dither': 2,
+      unified: 3,
+    };
 
-    gl.uniform2f(gl.getUniformLocation(this.asciiProg, 'uGridSize'), opts.cols, opts.rows);
-    gl.uniform2f(gl.getUniformLocation(this.asciiProg, 'uSceneTexel'), 1 / opts.sceneW, 1 / opts.sceneH);
-    gl.uniform1i(gl.getUniformLocation(this.asciiProg, 'uRampCount'), atlas.rampCount);
-    gl.uniform1i(gl.getUniformLocation(this.asciiProg, 'uAsciiMode'), modeMap[opts.asciiMode]);
-    gl.uniform1f(gl.getUniformLocation(this.asciiProg, 'uContrast'), opts.contrast);
-    gl.uniform1f(gl.getUniformLocation(this.asciiProg, 'uEdgeDetail'), opts.edgeDetail);
-    gl.uniform1i(gl.getUniformLocation(this.asciiProg, 'uIsLightMode'), theme.isLightMode ? 1 : 0);
+    gl.uniform2f(gl.getUniformLocation(this.cellSolverProg, 'uGridSize'), opts.cols, opts.rows);
+    gl.uniform2f(gl.getUniformLocation(this.cellSolverProg, 'uSceneTexel'), 1 / opts.sceneW, 1 / opts.sceneH);
+    gl.uniform1i(gl.getUniformLocation(this.cellSolverProg, 'uRampCount'), atlas.rampCount);
+    gl.uniform1i(gl.getUniformLocation(this.cellSolverProg, 'uAsciiMode'), modeMap[opts.asciiMode]);
+    gl.uniform1i(gl.getUniformLocation(this.cellSolverProg, 'uLayerStyle'), layerMap[opts.layerStyle]);
+    gl.uniform1i(gl.getUniformLocation(this.cellSolverProg, 'uHasGBuffer'), opts.hasGBuffer ? 1 : 0);
+    gl.uniform1i(gl.getUniformLocation(this.cellSolverProg, 'uHasPrevGlyph'), this.cellStateValid ? 1 : 0);
+    gl.uniform1f(gl.getUniformLocation(this.cellSolverProg, 'uStability'), opts.stability);
+    gl.uniform1f(gl.getUniformLocation(this.cellSolverProg, 'uDualTone'), opts.dualTone);
+    gl.uniform1f(gl.getUniformLocation(this.cellSolverProg, 'uContrast'), opts.contrast);
+    gl.uniform1f(gl.getUniformLocation(this.cellSolverProg, 'uEdgeDetail'), opts.edgeDetail);
+    gl.uniform1i(gl.getUniformLocation(this.cellSolverProg, 'uIsLightMode'), theme.isLightMode ? 1 : 0);
     gl.uniform3f(
-      gl.getUniformLocation(this.asciiProg, 'uBgColor'),
+      gl.getUniformLocation(this.cellSolverProg, 'uBgColor'),
       theme.bgRgb[0] / 255,
       theme.bgRgb[1] / 255,
       theme.bgRgb[2] / 255,
     );
     gl.uniform3f(
-      gl.getUniformLocation(this.asciiProg, 'uEdgeAccent'),
+      gl.getUniformLocation(this.cellSolverProg, 'uEdgeAccent'),
       theme.edgeAccentRgb[0] / 255,
       theme.edgeAccentRgb[1] / 255,
       theme.edgeAccentRgb[2] / 255,
     );
-    gl.uniform1f(gl.getUniformLocation(this.asciiProg, 'uGlitch'), opts.glitch ? 1 : 0);
-    gl.uniform1f(gl.getUniformLocation(this.asciiProg, 'uSnare'), opts.frame.snareStrength);
-    gl.uniform1f(gl.getUniformLocation(this.asciiProg, 'uTime'), opts.time);
+    gl.uniform1f(gl.getUniformLocation(this.cellSolverProg, 'uGlitch'), opts.glitch ? 1 : 0);
+    gl.uniform1f(gl.getUniformLocation(this.cellSolverProg, 'uSnare'), opts.frame.snareStrength);
+    gl.uniform1f(gl.getUniformLocation(this.cellSolverProg, 'uTime'), opts.time);
 
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    this.cellReadIdx = cellWriteIdx;
+    this.cellStateValid = true;
+
+    // Pass 3B: Full-Resolution Crisp Glyph Rasterizer
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboAscii!.fbo);
+    gl.viewport(0, 0, this.fboAscii!.width, this.fboAscii!.height);
+    gl.useProgram(this.asciiRasterProg);
+
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, writeCell.glyphTex);
+    gl.uniform1i(gl.getUniformLocation(this.asciiRasterProg, 'uGlyphTex'), 0);
+
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, writeCell.fgTex);
+    gl.uniform1i(gl.getUniformLocation(this.asciiRasterProg, 'uFgTex'), 1);
+
+    gl.activeTexture(gl.TEXTURE2);
+    gl.bindTexture(gl.TEXTURE_2D, writeCell.bgTex);
+    gl.uniform1i(gl.getUniformLocation(this.asciiRasterProg, 'uBgTex'), 2);
+
+    gl.activeTexture(gl.TEXTURE3);
+    gl.bindTexture(gl.TEXTURE_2D, this.atlasTex);
+    gl.uniform1i(gl.getUniformLocation(this.asciiRasterProg, 'uAtlasTex'), 3);
+
+    gl.uniform2f(gl.getUniformLocation(this.asciiRasterProg, 'uGridSize'), opts.cols, opts.rows);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
     // Pass 4a: Downscaled 2-pass Bloom
@@ -938,6 +1278,7 @@ export class WebGLAsciiEngine {
       this.canvas.width = outW;
       this.canvas.height = outH;
       this.fbValid = false;
+      this.cellStateValid = false;
     }
 
     const sceneW = Math.max(160, Math.min(720, cols * 4));
@@ -947,6 +1288,8 @@ export class WebGLAsciiEngine {
     this.fboSceneB = this.ensureFbo(this.fboSceneB, sceneW, sceneH, gl.LINEAR);
     this.fboFb[0] = this.ensureFbo(this.fboFb[0], sceneW, sceneH, gl.LINEAR);
     this.fboFb[1] = this.ensureFbo(this.fboFb[1], sceneW, sceneH, gl.LINEAR);
+    this.cellMrt[0] = this.ensureCellMrt(this.cellMrt[0], cols, rows);
+    this.cellMrt[1] = this.ensureCellMrt(this.cellMrt[1], cols, rows);
     this.fboAscii = this.ensureFbo(this.fboAscii, outW, outH, gl.LINEAR);
 
     const bloomW = Math.max(64, Math.floor(outW / 4));
@@ -969,6 +1312,7 @@ export class WebGLAsciiEngine {
 
     if (this.lastTimeRendered >= 0 && Math.abs(params.time - this.lastTimeRendered) > 0.35) {
       this.fbValid = false;
+      this.cellStateValid = false;
     }
     this.lastTimeRendered = params.time;
 
@@ -996,12 +1340,16 @@ export class WebGLAsciiEngine {
       rows: params.rows,
       time: params.time,
       frame: params.frame,
+      hasGBuffer: false,
       isTransitioning,
       transitionProgress: params.transitionProgress ?? 1,
       transitionType: params.transitionType ?? 'crossfade',
       themeId: params.themeId,
       charsetId: params.charsetId,
       asciiMode: params.asciiMode,
+      layerStyle: params.layerStyle,
+      stability: params.stability,
+      dualTone: params.dualTone,
       contrast: params.contrast,
       edgeDetail: params.edgeDetail,
       trails: params.trails,
@@ -1024,6 +1372,7 @@ export class WebGLAsciiEngine {
 
     if (this.lastTimeRendered >= 0 && Math.abs(params.time - this.lastTimeRendered) > 0.35) {
       this.fbValid = false;
+      this.cellStateValid = false;
     }
     this.lastTimeRendered = params.time;
 
@@ -1039,6 +1388,22 @@ export class WebGLAsciiEngine {
       this.importExternalCanvasPass(params.sourceCanvasA, this.storyTexA, this.fboSceneA!);
     }
 
+    const hasGBuffer = Boolean(params.gbufferCanvas);
+    if (params.gbufferCanvas) {
+      gl.bindTexture(gl.TEXTURE_2D, this.gbufTex);
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+      gl.texImage2D(
+        gl.TEXTURE_2D,
+        0,
+        gl.RGBA8,
+        gl.RGBA,
+        gl.UNSIGNED_BYTE,
+        params.gbufferCanvas,
+      );
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+    }
+
     this.runPostPasses({
       outW,
       outH,
@@ -1048,12 +1413,16 @@ export class WebGLAsciiEngine {
       rows: params.rows,
       time: params.time,
       frame: params.frame,
+      hasGBuffer,
       isTransitioning,
       transitionProgress: params.transitionProgress ?? 1,
       transitionType: params.transitionType ?? 'crossfade',
       themeId: params.themeId,
       charsetId: params.charsetId,
       asciiMode: params.asciiMode,
+      layerStyle: params.layerStyle,
+      stability: params.stability,
+      dualTone: params.dualTone,
       contrast: params.contrast,
       edgeDetail: params.edgeDetail,
       trails: params.trails,
@@ -1064,11 +1433,6 @@ export class WebGLAsciiEngine {
     });
   }
 
-  /**
-   * Draws WebGL2 output onto target 2D canvas and optionally overlays:
-   * - Swiss Editorial hairline frame + track title + scene/act tag
-   * - Cinematic bottom-center lyrics or story subtitle
-   */
   public drawCompositeTo2D(
     targetCtx: CanvasRenderingContext2D,
     width: number,
@@ -1090,7 +1454,6 @@ export class WebGLAsciiEngine {
     const [ar, ag, ab] = theme.accentRgb;
     const pad = Math.max(14, Math.round(Math.min(width, height) * 0.026));
 
-    // Bottom-center Story / Lyric Subtitle
     if (opts.subtitle && opts.subtitle.trim().length > 0) {
       targetCtx.save();
       const subSize = Math.max(12, Math.round(Math.min(width, height) * 0.025));
@@ -1176,7 +1539,8 @@ export class WebGLAsciiEngine {
 
     gl.deleteProgram(this.storyImportProg);
     gl.deleteProgram(this.feedbackProg);
-    gl.deleteProgram(this.asciiProg);
+    gl.deleteProgram(this.cellSolverProg);
+    gl.deleteProgram(this.asciiRasterProg);
     gl.deleteProgram(this.blurProg);
     gl.deleteProgram(this.compositeProg);
 
@@ -1196,9 +1560,19 @@ export class WebGLAsciiEngine {
       }
     }
 
+    for (const mrt of this.cellMrt) {
+      if (mrt) {
+        gl.deleteFramebuffer(mrt.fbo);
+        gl.deleteTexture(mrt.glyphTex);
+        gl.deleteTexture(mrt.fgTex);
+        gl.deleteTexture(mrt.bgTex);
+      }
+    }
+
     gl.deleteTexture(this.audioTex);
     gl.deleteTexture(this.storyTexA);
     gl.deleteTexture(this.storyTexB);
+    gl.deleteTexture(this.gbufTex);
     gl.deleteTexture(this.atlasTex);
     gl.deleteTexture(this.shapeTex);
     gl.deleteTexture(this.lutTex);

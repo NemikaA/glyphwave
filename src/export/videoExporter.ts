@@ -1,5 +1,7 @@
 import { ArrayBufferTarget, Muxer } from 'mp4-muxer';
 import type { AnalyzedTrack } from '../audio/types.ts';
+import { loadCustom3DModel, type LoadedCustomModel } from '../cinema/customAssetLoader.ts';
+import type { MediaSourceController } from '../cinema/mediaEngine.ts';
 import { ThreeStoryRenderer } from '../cinema/storyRenderer.ts';
 import type { StoryScript } from '../cinema/types.ts';
 import { WebGLAsciiEngine } from '../engine/webglPipeline.ts';
@@ -149,6 +151,8 @@ async function exportMp4Offline(
   track: AnalyzedTrack,
   cues: SceneCue[],
   storyScript: StoryScript | null,
+  customHeroFile: File | null,
+  mediaSource: MediaSourceController | null,
   visualConfig: StudioVisualConfig,
   exportOpts: ExportOptions,
   onProgress: (p: ExportProgress) => void,
@@ -227,8 +231,14 @@ async function exportMp4Offline(
   const engine = new WebGLAsciiEngine();
   const storyRenderer =
     visualConfig.engineMode === 'story' ? new ThreeStoryRenderer() : null;
+  let exportCustomModel: LoadedCustomModel | null = null;
 
   try {
+    if (storyRenderer && customHeroFile) {
+      exportCustomModel = await loadCustom3DModel(customHeroFile);
+      storyRenderer.setCustomHero(exportCustomModel);
+    }
+
     const chunkFrames = 4096;
     const totalAudioFrames = audioBuffer.length;
     const totalAudioChunks = Math.ceil(totalAudioFrames / chunkFrames);
@@ -303,6 +313,10 @@ async function exportMp4Offline(
       }
 
       const t = f / fps;
+      if (visualConfig.engineMode === 'media' && mediaSource) {
+        await mediaSource.seekVideoTo(t);
+      }
+
       compositor.renderFrame({
         targetCtx: ctx,
         width,
@@ -311,6 +325,8 @@ async function exportMp4Offline(
         cues,
         storyScript,
         storyRenderer,
+        mediaSource,
+        isPlaying: false,
         time: t,
         config: visualConfig,
         engine,
@@ -366,6 +382,7 @@ async function exportMp4Offline(
       format: 'mp4',
     };
   } finally {
+    exportCustomModel?.dispose();
     storyRenderer?.dispose();
     engine.dispose();
     try {
@@ -385,6 +402,8 @@ async function exportWebmLive(
   track: AnalyzedTrack,
   cues: SceneCue[],
   storyScript: StoryScript | null,
+  customHeroFile: File | null,
+  mediaSource: MediaSourceController | null,
   visualConfig: StudioVisualConfig,
   exportOpts: ExportOptions,
   onProgress: (p: ExportProgress) => void,
@@ -404,6 +423,11 @@ async function exportWebmLive(
   const engine = new WebGLAsciiEngine();
   const storyRenderer =
     visualConfig.engineMode === 'story' ? new ThreeStoryRenderer() : null;
+  let exportCustomModel: LoadedCustomModel | null = null;
+  if (storyRenderer && customHeroFile) {
+    exportCustomModel = await loadCustom3DModel(customHeroFile);
+    storyRenderer.setCustomHero(exportCustomModel);
+  }
   const compositor = new VideoFrameCompositor();
 
   compositor.renderFrame({
@@ -414,6 +438,8 @@ async function exportWebmLive(
     cues,
     storyScript,
     storyRenderer,
+    mediaSource,
+    isPlaying: true,
     time: 0,
     config: visualConfig,
     engine,
@@ -460,6 +486,7 @@ async function exportWebmLive(
 
     const cleanup = () => {
       cancelAnimationFrame(rafId);
+      exportCustomModel?.dispose();
       storyRenderer?.dispose();
       engine.dispose();
       try {
@@ -528,6 +555,8 @@ async function exportWebmLive(
         cues,
         storyScript,
         storyRenderer,
+        mediaSource,
+        isPlaying: true,
         time: clamped,
         config: visualConfig,
         engine,
@@ -558,6 +587,8 @@ export async function exportAsciiVideo(
   track: AnalyzedTrack,
   cues: SceneCue[],
   storyScript: StoryScript | null,
+  customHeroFile: File | null,
+  mediaSource: MediaSourceController | null,
   visualConfig: StudioVisualConfig,
   exportOpts: ExportOptions,
   onProgress: (p: ExportProgress) => void,
@@ -569,6 +600,8 @@ export async function exportAsciiVideo(
         track,
         cues,
         storyScript,
+        customHeroFile,
+        mediaSource,
         visualConfig,
         { ...exportOpts, format: 'webm' },
         onProgress,
@@ -580,6 +613,8 @@ export async function exportAsciiVideo(
         track,
         cues,
         storyScript,
+        customHeroFile,
+        mediaSource,
         visualConfig,
         exportOpts,
         onProgress,
@@ -601,6 +636,8 @@ export async function exportAsciiVideo(
         track,
         cues,
         storyScript,
+        customHeroFile,
+        mediaSource,
         visualConfig,
         { ...exportOpts, format: 'webm' },
         onProgress,
@@ -613,6 +650,8 @@ export async function exportAsciiVideo(
     track,
     cues,
     storyScript,
+    customHeroFile,
+    mediaSource,
     visualConfig,
     exportOpts,
     onProgress,

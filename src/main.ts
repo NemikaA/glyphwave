@@ -1,6 +1,8 @@
 import { analyzeAudioBuffer } from './audio/analyzer.ts';
 import { createDemoTrack, type DemoTrackId } from './audio/demoTrack.ts';
 import type { AnalyzedTrack } from './audio/types.ts';
+import { loadCustom3DModel, type LoadedCustomModel } from './cinema/customAssetLoader.ts';
+import { MediaSourceController, type KenBurnsMotion } from './cinema/mediaEngine.ts';
 import {
   STORY_PRESET_LIST,
   generateStoryScript,
@@ -8,7 +10,11 @@ import {
 } from './cinema/storyDirector.ts';
 import { ThreeStoryRenderer } from './cinema/storyRenderer.ts';
 import type { StoryPresetId, StoryScript } from './cinema/types.ts';
-import { WebGLAsciiEngine, type AsciiRenderMode } from './engine/webglPipeline.ts';
+import {
+  WebGLAsciiEngine,
+  type AsciiRenderMode,
+  type LayerStyleId,
+} from './engine/webglPipeline.ts';
 import { CINEMA_SCENE_LIST } from './engine/shaders/scenes.ts';
 import {
   exportAsciiVideo,
@@ -73,21 +79,39 @@ const storyboardTrack = document.getElementById('storyboard-track') as HTMLEleme
 
 const engineModeSegmented = document.getElementById('engine-mode-segmented') as HTMLElement;
 const storyPanel = document.getElementById('story-panel') as HTMLElement;
+const mediaPanel = document.getElementById('media-panel') as HTMLElement;
 const abstractPanel = document.getElementById('abstract-panel') as HTMLElement;
+
 const storyPresetGrid = document.getElementById('story-preset-grid') as HTMLElement;
+const heroFileInput = document.getElementById('hero-file-input') as HTMLInputElement;
+const btnUploadHero = document.getElementById('btn-upload-hero') as HTMLButtonElement;
+const btnResetHero = document.getElementById('btn-reset-hero') as HTMLButtonElement;
+const heroModelLabel = document.getElementById('hero-model-label') as HTMLElement;
+
 const storyPromptInput = document.getElementById('story-prompt-input') as HTMLInputElement;
 const btnGenerateStory = document.getElementById('btn-generate-story') as HTMLButtonElement;
 const lyricsInput = document.getElementById('lyrics-input') as HTMLTextAreaElement;
 const toggleSubtitles = document.getElementById('toggle-subtitles') as HTMLInputElement;
 
+const mediaFileInput = document.getElementById('media-file-input') as HTMLInputElement;
+const btnUploadMedia = document.getElementById('btn-upload-media') as HTMLButtonElement;
+const btnClearMedia = document.getElementById('btn-clear-media') as HTMLButtonElement;
+const mediaStatusLabel = document.getElementById('media-status-label') as HTMLElement;
+const kenburnsSelect = document.getElementById('kenburns-select') as HTMLSelectElement;
+
 const btnRemix = document.getElementById('btn-remix') as HTMLButtonElement;
 const modeSegmented = document.getElementById('mode-segmented') as HTMLElement;
 const sceneGrid = document.getElementById('scene-grid') as HTMLElement;
 const themeGrid = document.getElementById('theme-grid') as HTMLElement;
+const layerStyleSelect = document.getElementById('layer-style-select') as HTMLSelectElement;
 const asciiModeSegmented = document.getElementById('ascii-mode-segmented') as HTMLElement;
 const ratioSegmented = document.getElementById('ratio-segmented') as HTMLElement;
 const charsetSelect = document.getElementById('charset-select') as HTMLSelectElement;
 
+const sliderStability = document.getElementById('slider-stability') as HTMLInputElement;
+const valStability = document.getElementById('val-stability') as HTMLElement;
+const sliderDualTone = document.getElementById('slider-dualtone') as HTMLInputElement;
+const valDualTone = document.getElementById('val-dualtone') as HTMLElement;
 const sliderDensity = document.getElementById('slider-density') as HTMLInputElement;
 const valDensity = document.getElementById('val-density') as HTMLElement;
 const sliderContrast = document.getElementById('slider-contrast') as HTMLInputElement;
@@ -125,6 +149,7 @@ const exportErrorEl = document.getElementById('export-error') as HTMLElement;
 // Engine & State
 const engine = new WebGLAsciiEngine();
 const storyRenderer = new ThreeStoryRenderer();
+const mediaSource = new MediaSourceController();
 const compositor = new VideoFrameCompositor();
 
 const visualConfig: StudioVisualConfig = {
@@ -138,6 +163,9 @@ const visualConfig: StudioVisualConfig = {
   themeId: 'editorial-noir',
   charsetId: 'editorial',
   asciiMode: 'pro-edge-shape',
+  layerStyle: 'anime-split',
+  stability: 0.65,
+  dualTone: 0.35,
   aspectRatio: '16:9',
   densityCols: 96,
   contrast: 2.15,
@@ -159,6 +187,8 @@ let sourceNode: AudioBufferSourceNode | null = null;
 let currentTrack: AnalyzedTrack | null = null;
 let cues: SceneCue[] = [];
 let storyScript: StoryScript | null = null;
+let customHeroModel: LoadedCustomModel | null = null;
+let customHeroFile: File | null = null;
 let remixSalt = 0;
 
 let isPlaying = false;
@@ -303,6 +333,9 @@ function syncStoryboardUI(): void {
         renderPreviewOnce();
       },
     );
+  } else if (visualConfig.engineMode === 'media') {
+    sbTitle.textContent = 'MEDIA / CLIP FX TIMELINE';
+    storyboardTrack.innerHTML = '';
   } else {
     sbTitle.textContent = 'ABSTRACT SHADER STORYBOARD';
     renderStoryboardBlocks(
@@ -442,6 +475,8 @@ function renderPreviewOnce(): void {
     cues,
     storyScript,
     storyRenderer,
+    mediaSource,
+    isPlaying,
     time: t,
     config: visualConfig,
     engine,
@@ -480,7 +515,6 @@ function syncPresetChips(): void {
 }
 
 function initSidebarControls(): void {
-  // Story Presets
   storyPresetGrid.innerHTML = '';
   for (const preset of STORY_PRESET_LIST) {
     const btn = document.createElement('button');
@@ -505,7 +539,6 @@ function initSidebarControls(): void {
     storyPresetGrid.appendChild(btn);
   }
 
-  // 8 Abstract Scene chips
   sceneGrid.innerHTML = '';
   for (const scene of CINEMA_SCENE_LIST) {
     const btn = document.createElement('button');
@@ -523,7 +556,6 @@ function initSidebarControls(): void {
     sceneGrid.appendChild(btn);
   }
 
-  // 8 Editorial Theme swatches
   themeGrid.innerHTML = '';
   for (const theme of THEME_LIST) {
     const btn = document.createElement('button');
@@ -561,7 +593,6 @@ function initSidebarControls(): void {
     themeGrid.appendChild(btn);
   }
 
-  // Charsets
   charsetSelect.innerHTML = '';
   for (const cs of CHARSET_LIST) {
     const opt = document.createElement('option');
@@ -582,9 +613,9 @@ function syncEngineModeUI(): void {
       (b as HTMLElement).dataset.engine === visualConfig.engineMode,
     );
   });
-  const isStory = visualConfig.engineMode === 'story';
-  storyPanel.hidden = !isStory;
-  abstractPanel.hidden = isStory;
+  storyPanel.hidden = visualConfig.engineMode !== 'story';
+  mediaPanel.hidden = visualConfig.engineMode !== 'media';
+  abstractPanel.hidden = visualConfig.engineMode !== 'abstract';
 }
 
 function syncModeButtons(): void {
@@ -682,11 +713,77 @@ stageWrapper.addEventListener('drop', (e) => {
 engineModeSegmented.addEventListener('click', (e) => {
   const btn = (e.target as HTMLElement).closest('.seg-btn') as HTMLElement | null;
   if (!btn?.dataset.engine) return;
-  visualConfig.engineMode = btn.dataset.engine as 'story' | 'abstract';
+  visualConfig.engineMode = btn.dataset.engine as 'story' | 'media' | 'abstract';
   syncEngineModeUI();
   engine.resetFeedback();
   syncStoryboardUI();
   renderPreviewOnce();
+});
+
+// Custom 3D Hero (.glb / .obj)
+btnUploadHero.addEventListener('click', () => heroFileInput.click());
+heroFileInput.addEventListener('change', async () => {
+  const file = heroFileInput.files?.[0];
+  heroFileInput.value = '';
+  if (!file) return;
+  heroModelLabel.textContent = 'Loading...';
+  try {
+    const loaded = await loadCustom3DModel(file);
+    customHeroModel?.dispose();
+    customHeroModel = loaded;
+    customHeroFile = file;
+    storyRenderer.setCustomHero(loaded);
+    heroModelLabel.textContent = file.name;
+    btnResetHero.hidden = false;
+    engine.resetFeedback();
+    renderPreviewOnce();
+  } catch (err) {
+    heroModelLabel.textContent = err instanceof Error ? err.message : 'Load failed';
+  }
+});
+
+btnResetHero.addEventListener('click', () => {
+  storyRenderer.setCustomHero(null);
+  customHeroModel?.dispose();
+  customHeroModel = null;
+  customHeroFile = null;
+  heroModelLabel.textContent = 'Procedural Hero';
+  btnResetHero.hidden = true;
+  engine.resetFeedback();
+  renderPreviewOnce();
+});
+
+// Media / Clip FX upload
+btnUploadMedia.addEventListener('click', () => mediaFileInput.click());
+mediaFileInput.addEventListener('change', async () => {
+  const file = mediaFileInput.files?.[0];
+  mediaFileInput.value = '';
+  if (!file) return;
+  mediaStatusLabel.textContent = 'Loading...';
+  try {
+    const info = await mediaSource.loadFile(file);
+    mediaStatusLabel.textContent = info.name;
+    btnClearMedia.hidden = false;
+    visualConfig.engineMode = 'media';
+    syncEngineModeUI();
+    engine.resetFeedback();
+    syncStoryboardUI();
+    renderPreviewOnce();
+  } catch (err) {
+    mediaStatusLabel.textContent = err instanceof Error ? err.message : 'Load failed';
+  }
+});
+
+btnClearMedia.addEventListener('click', () => {
+  mediaSource.clearSource();
+  mediaStatusLabel.textContent = 'Procedural Glow';
+  btnClearMedia.hidden = true;
+  engine.resetFeedback();
+  renderPreviewOnce();
+});
+
+kenburnsSelect.addEventListener('change', () => {
+  mediaSource.motion = kenburnsSelect.value as KenBurnsMotion;
 });
 
 function applyPromptAndLyrics(): void {
@@ -727,6 +824,12 @@ modeSegmented.addEventListener('click', (e) => {
   syncSceneChips();
 });
 
+layerStyleSelect.addEventListener('change', () => {
+  visualConfig.layerStyle = layerStyleSelect.value as LayerStyleId;
+  engine.resetFeedback();
+  renderPreviewOnce();
+});
+
 asciiModeSegmented.addEventListener('click', (e) => {
   const btn = (e.target as HTMLElement).closest('.seg-btn') as HTMLElement | null;
   if (!btn?.dataset.asciimode) return;
@@ -757,6 +860,16 @@ ratioSegmented.addEventListener('click', (e) => {
     ratio === '16:9' ? 'ratio-16-9' : ratio === '1:1' ? 'ratio-1-1' : 'ratio-9-16',
   );
   engine.resetFeedback();
+});
+
+sliderStability.addEventListener('input', () => {
+  visualConfig.stability = Number(sliderStability.value);
+  valStability.textContent = `${Math.round(visualConfig.stability * 100)}%`;
+});
+
+sliderDualTone.addEventListener('input', () => {
+  visualConfig.dualTone = Number(sliderDualTone.value);
+  valDualTone.textContent = `${Math.round(visualConfig.dualTone * 100)}%`;
 });
 
 sliderDensity.addEventListener('input', () => {
@@ -873,6 +986,8 @@ btnStartExport.addEventListener('click', async () => {
       currentTrack,
       cues,
       storyScript,
+      customHeroFile,
+      mediaSource,
       visualConfig,
       {
         resolution: exportResolution,

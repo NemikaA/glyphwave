@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { analyzeAudioBuffer, sampleTrackAt } from '../audio/analyzer.ts';
 import { FFT_HALF, FFT_SIZE, fftReal } from '../audio/fft.ts';
+import { computeKenBurnsTransform } from '../cinema/mediaEngine.ts';
 import {
   generateStoryScript,
   inferStoryPresetFromPrompt,
@@ -11,6 +12,10 @@ import {
   computeShapeVectorsFromPixels,
 } from '../engine/glyphAtlas.ts';
 import { CINEMA_SCENES } from '../engine/shaders/scenes.ts';
+import {
+  computeCellFlickerRate,
+  selectGlyphWithHysteresis,
+} from '../engine/webglPipeline.ts';
 import { generateStoryboard } from '../visuals/choreographer.ts';
 
 function makeFakeAudioBuffer(
@@ -34,7 +39,7 @@ function makeFakeAudioBuffer(
   } as unknown as AudioBuffer;
 }
 
-describe('GlyphWave v3 DSP, Story Director & 6D Shape Atlas', () => {
+describe('GlyphWave v4 Film-Grade ASCII Engine & Story Director', () => {
   it('fftReal detects peak frequency bin on a 440Hz sine wave', () => {
     const sampleRate = 44100;
     const input = new Float32Array(FFT_SIZE);
@@ -123,7 +128,6 @@ describe('GlyphWave v3 DSP, Story Director & 6D Shape Atlas', () => {
 
   it('generateStoryScript builds a continuous 4-act narrative aligned to emotional climax', () => {
     const buf = makeFakeAudioBuffer(22050, 20, (t) => {
-      // Quiet early, big vocal climax around 11..15s, quiet outro
       const env = t >= 10 && t <= 16 ? 1.0 : 0.28;
       return Math.sin(2 * Math.PI * 520 * t) * env * 0.7;
     });
@@ -194,5 +198,40 @@ describe('GlyphWave v3 DSP, Story Director & 6D Shape Atlas', () => {
     expect(sv[1 * 4 + 0]).toBeGreaterThan(sv[1 * 4 + 1]);
     expect(sv[(MAX_RAMP_GLYPHS + 1) * 4 + 1]).toBeGreaterThan(20);
     expect(sv[2 * 4 + 0]).toBeGreaterThan(sv[(MAX_RAMP_GLYPHS + 2) * 4 + 2]);
+  });
+
+  it('selectGlyphWithHysteresis eliminates A-B-A oscillation flicker', () => {
+    // Simulate minor boundary jitter where bestIdx alternates between 4 and 5 with tiny error diff
+    const rawSeq: number[][] = [];
+    const calmSeq: number[][] = [];
+    let prevCalm = 4;
+
+    for (let t = 0; t < 8; t++) {
+      const candidate = t % 2 === 0 ? 4 : 5;
+      const candidateErr = 0.08;
+      const prevErr = 0.11; // only 0.03 worse than candidate
+
+      rawSeq.push([candidate]);
+      prevCalm = selectGlyphWithHysteresis(prevCalm, prevErr, candidate, candidateErr, 0.65, false);
+      calmSeq.push([prevCalm]);
+    }
+
+    expect(computeCellFlickerRate(rawSeq)).toBeGreaterThan(0.8);
+    expect(computeCellFlickerRate(calmSeq)).toBe(0);
+  });
+
+  it('computeKenBurnsTransform computes bounded deterministic camera motion', () => {
+    const z0 = computeKenBurnsTransform('zoom', 0, 0.2);
+    const z1 = computeKenBurnsTransform('zoom', 1, 0.8);
+    expect(z1.scale).toBeGreaterThan(z0.scale);
+
+    const p0 = computeKenBurnsTransform('pan', 0, 0.5);
+    const p1 = computeKenBurnsTransform('pan', 1, 0.5);
+    expect(p0.panX).toBeLessThan(0);
+    expect(p1.panX).toBeGreaterThan(0);
+
+    const st = computeKenBurnsTransform('static', 0.5, 0.9);
+    expect(st.scale).toBe(1);
+    expect(st.panX).toBe(0);
   });
 });

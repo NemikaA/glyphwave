@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>GlyphWave — 3D Story Cinema ASCII Music Video Studio</title>
+    <title>GlyphWave — Film-Grade 3D &amp; ASCII Music Video Studio</title>
   </head>
   <body>
     <div id="app" class="studio-shell">
@@ -12,7 +12,7 @@
           <span class="brand-glyph" aria-hidden="true">▓</span>
           <div class="brand-text">
             <span class="brand-name">GLYPHWAVE</span>
-            <span class="brand-sub">3D NARRATIVE ASCII CINEMA ENGINE</span>
+            <span class="brand-sub">G-BUFFER EDGE + 6D SHAPE + HYSTERESIS ENGINE</span>
           </div>
         </div>
 
@@ -68,14 +68,14 @@
                 <div class="drop-card">
                   <div class="drop-ascii" aria-hidden="true">
                     ╔═════════════════════════════════════╗<br />
-                    ║  ▓▓  GLYPHWAVE STORY CINEMA    ▓▓  ║<br />
+                    ║  ▓▓  GLYPHWAVE CINEMA STUDIO   ▓▓  ║<br />
                     ╚═════════════════════════════════════╝
                   </div>
-                  <h2>Turn any song into a 3D ASCII story film</h2>
+                  <h2>Turn any song into a film-grade ASCII story</h2>
                   <p>
-                    Pure-code articulated 3D characters, feathered wings, monumental
-                    staircases, and emotional camera arcs rendered through WebGL2
-                    Acerola edge strokes &amp; 6D shape-vector ASCII shaders.
+                    3D G-Buffer silhouettes, Acerola 5-tap directional strokes, Alex Harri
+                    6D shape vectors, temporal glyph hysteresis, custom .glb/.obj heroes
+                    &amp; video-to-ASCII clip FX — 100% in code.
                   </p>
                   <div class="drop-actions">
                     <button type="button" id="btn-drop-upload" class="btn btn-primary">
@@ -145,9 +145,12 @@
         <aside class="sidebar">
           <div class="panel-group">
             <h3>Engine Mode</h3>
-            <div class="segmented" id="engine-mode-segmented">
+            <div class="segmented compact" id="engine-mode-segmented">
               <button type="button" class="seg-btn active" data-engine="story">
                 Story Cinema
+              </button>
+              <button type="button" class="seg-btn" data-engine="media">
+                Media / Clip
               </button>
               <button type="button" class="seg-btn" data-engine="abstract">
                 Abstract 3D
@@ -160,6 +163,22 @@
             <h3>Story Director</h3>
 
             <div class="preset-grid" id="story-preset-grid"></div>
+
+            <div class="asset-box">
+              <div class="asset-head">
+                <span class="control-label">3D Character Rig</span>
+                <span id="hero-model-label" class="asset-badge">Procedural Hero</span>
+              </div>
+              <div class="asset-actions">
+                <input type="file" id="hero-file-input" accept=".glb,.gltf,.obj" hidden />
+                <button type="button" id="btn-upload-hero" class="btn-mini">
+                  Import .glb / .obj
+                </button>
+                <button type="button" id="btn-reset-hero" class="btn-mini" hidden>
+                  Reset
+                </button>
+              </div>
+            </div>
 
             <label class="text-field">
               <span class="control-label">Song / Story Prompt</span>
@@ -189,6 +208,44 @@
             <label class="toggle-row">
               <span>Show Story / Lyric Subtitles</span>
               <input type="checkbox" id="toggle-subtitles" checked />
+            </label>
+          </div>
+
+          <!-- Media / Clip FX Controls -->
+          <div class="panel-group" id="media-panel" hidden>
+            <h3>Media / Clip FX</h3>
+            <p class="field-note">
+              Upload any video (.mp4/.webm) or illustration (.png/.jpg) to stylize it
+              through the ASCII cinema shader synced to your track.
+            </p>
+            <div class="asset-box">
+              <div class="asset-head">
+                <span class="control-label">Source Media</span>
+                <span id="media-status-label" class="asset-badge">Procedural Glow</span>
+              </div>
+              <div class="asset-actions">
+                <input
+                  type="file"
+                  id="media-file-input"
+                  accept="video/*,image/*,.mp4,.webm,.mov,.png,.jpg,.jpeg,.webp"
+                  hidden
+                />
+                <button type="button" id="btn-upload-media" class="btn-mini">
+                  Choose Image / Video
+                </button>
+                <button type="button" id="btn-clear-media" class="btn-mini" hidden>
+                  Clear
+                </button>
+              </div>
+            </div>
+
+            <label class="control-row">
+              <span class="control-label">Camera Motion</span>
+              <select id="kenburns-select" class="select-input">
+                <option value="zoom">Slow Zoom</option>
+                <option value="pan">Cinematic Pan</option>
+                <option value="static">Static</option>
+              </select>
             </label>
           </div>
 
@@ -223,7 +280,17 @@
           </div>
 
           <div class="panel-group">
-            <h3>ASCII Pipeline</h3>
+            <h3>ASCII Cinema Pipeline</h3>
+
+            <label class="control-row">
+              <span class="control-label">Layer Style</span>
+              <select id="layer-style-select" class="select-input">
+                <option value="anime-split">Anime Split (Hero + Soft BG)</option>
+                <option value="pure-lines">Pure Line Art (IFAKA)</option>
+                <option value="atkinson-dither">Atkinson / Bayer Dither</option>
+                <option value="unified">Unified Full Detail</option>
+              </select>
+            </label>
 
             <div class="segmented compact" id="ascii-mode-segmented">
               <button type="button" class="seg-btn active" data-asciimode="pro-edge-shape">
@@ -249,6 +316,22 @@
             <label class="control-row">
               <span class="control-label">Character Set</span>
               <select id="charset-select" class="select-input"></select>
+            </label>
+
+            <label class="slider-row">
+              <div class="slider-head">
+                <span>Anti-Flicker Calmness</span>
+                <span id="val-stability" class="slider-val">65%</span>
+              </div>
+              <input type="range" id="slider-stability" min="0" max="1" step="0.05" value="0.65" />
+            </label>
+
+            <label class="slider-row">
+              <div class="slider-head">
+                <span>Dual-Tone Cell Fit</span>
+                <span id="val-dualtone" class="slider-val">35%</span>
+              </div>
+              <input type="range" id="slider-dualtone" min="0" max="1" step="0.05" value="0.35" />
             </label>
 
             <label class="slider-row">

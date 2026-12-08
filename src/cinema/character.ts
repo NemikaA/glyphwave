@@ -13,6 +13,62 @@ interface LimbRig {
   lower: THREE.Group;
 }
 
+/**
+ * Injects deterministic 3D object-space anchored stipple shading into MeshStandardMaterial
+ * so mid-tone dot texture moves rigidly with the character's limbs (IFAKA/Garcia et al.)
+ * instead of swimming across screen pixels.
+ */
+function createStippledHeroMaterial(
+  colorHex: number,
+  roughness: number,
+  metalness: number,
+  emissiveHex = 0x000000,
+  doubleSide = false,
+): THREE.MeshStandardMaterial {
+  const mat = new THREE.MeshStandardMaterial({
+    color: colorHex,
+    roughness,
+    metalness,
+    emissive: new THREE.Color(emissiveHex),
+    side: doubleSide ? THREE.DoubleSide : THREE.FrontSide,
+  });
+
+  mat.onBeforeCompile = (shader) => {
+    shader.vertexShader = shader.vertexShader
+      .replace(
+        '#include <common>',
+        `#include <common>
+varying vec3 vObjPos;`,
+      )
+      .replace(
+        '#include <begin_vertex>',
+        `#include <begin_vertex>
+vObjPos = position;`,
+      );
+
+    shader.fragmentShader = shader.fragmentShader
+      .replace(
+        '#include <common>',
+        `#include <common>
+varying vec3 vObjPos;`,
+      )
+      .replace(
+        '#include <dithering_fragment>',
+        `
+float lumStipple = dot(gl_FragColor.rgb, vec3(0.299, 0.587, 0.114));
+if (lumStipple > 0.12 && lumStipple < 0.72) {
+  vec3 cell3 = floor(vObjPos * 14.0);
+  float h3 = fract(sin(dot(cell3, vec3(12.9898, 78.233, 37.719))) * 43758.5453);
+  float stippleMask = smoothstep(0.35, 0.85, h3);
+  gl_FragColor.rgb *= mix(0.76, 1.12, stippleMask);
+}
+#include <dithering_fragment>`,
+      );
+  };
+  mat.customProgramCacheKey = () => `stipple-${colorHex}-${doubleSide ? '2s' : '1s'}`;
+  return mat;
+}
+
 export class ArticulatedFigure {
   public readonly root: THREE.Group;
   private pelvis: THREE.Group;
@@ -35,23 +91,19 @@ export class ArticulatedFigure {
   constructor(isCompanion = false) {
     this.root = new THREE.Group();
 
-    const bodyMat = new THREE.MeshStandardMaterial({
-      color: isCompanion ? 0x6b7280 : 0xe4e8f0,
-      roughness: isCompanion ? 0.65 : 0.36,
-      metalness: isCompanion ? 0.1 : 0.25,
-    });
-    const wingMat = new THREE.MeshStandardMaterial({
-      color: 0xf4f5f8,
-      roughness: 0.42,
-      metalness: 0.15,
-      emissive: new THREE.Color(0x141820),
-    });
-    const capeMat = new THREE.MeshStandardMaterial({
-      color: isCompanion ? 0x4b5563 : 0xcbd5e1,
-      roughness: 0.55,
-      metalness: 0.12,
-      side: THREE.DoubleSide,
-    });
+    const bodyMat = createStippledHeroMaterial(
+      isCompanion ? 0x6b7280 : 0xe4e8f0,
+      isCompanion ? 0.65 : 0.36,
+      isCompanion ? 0.1 : 0.25,
+    );
+    const wingMat = createStippledHeroMaterial(0xf4f5f8, 0.42, 0.15, 0x141820);
+    const capeMat = createStippledHeroMaterial(
+      isCompanion ? 0x4b5563 : 0xcbd5e1,
+      0.55,
+      0.12,
+      0x000000,
+      true,
+    );
     this.materials.push(bodyMat, wingMat, capeMat);
 
     const trackGeo = <T extends THREE.BufferGeometry>(g: T): T => {
@@ -59,7 +111,6 @@ export class ArticulatedFigure {
       return g;
     };
 
-    // Pelvis (center around y = 1.02)
     this.pelvis = new THREE.Group();
     this.pelvis.position.set(0, 1.02, 0);
     this.root.add(this.pelvis);
@@ -71,7 +122,6 @@ export class ArticulatedFigure {
     pelvisMesh.scale.set(1.15, 0.85, 0.82);
     this.pelvis.add(pelvisMesh);
 
-    // Torso (heroic tapered lathe silhouette)
     this.torso = new THREE.Group();
     this.torso.position.set(0, 0.08, 0);
     this.pelvis.add(this.torso);
@@ -89,7 +139,6 @@ export class ArticulatedFigure {
     torsoMesh.scale.set(1.12, 1.0, 0.72);
     this.torso.add(torsoMesh);
 
-    // Shoulder pads for clear readable silhouette in ASCII
     const shoulderGeo = trackGeo(new THREE.SphereGeometry(0.105, 12, 10));
     const lShPad = new THREE.Mesh(shoulderGeo, bodyMat);
     lShPad.position.set(-0.24, 0.56, 0);
@@ -97,7 +146,6 @@ export class ArticulatedFigure {
     rShPad.position.set(0.24, 0.56, 0);
     this.torso.add(lShPad, rShPad);
 
-    // Neck + Head
     this.headGroup = new THREE.Group();
     this.headGroup.position.set(0, 0.69, 0);
     this.torso.add(this.headGroup);
@@ -117,7 +165,6 @@ export class ArticulatedFigure {
     headMesh.position.set(0, 0.22, 0.015);
     this.headGroup.add(headMesh);
 
-    // Flowing procedural coat / cape (3 overlapping ribbon strips)
     const stripGeo = trackGeo(new THREE.PlaneGeometry(0.46, 0.92, 2, 6));
     stripGeo.translate(0, -0.46, 0);
     for (let s = 0; s < 3; s++) {
@@ -128,7 +175,6 @@ export class ArticulatedFigure {
       this.capePanels.push(strip);
     }
 
-    // Arms
     this.leftArm = this.createLimb(0.36, 0.34, 0.068, 0.054, bodyMat, trackGeo, true);
     this.leftArm.upper.position.set(-0.26, 0.56, 0);
     this.torso.add(this.leftArm.upper);
@@ -137,7 +183,6 @@ export class ArticulatedFigure {
     this.rightArm.upper.position.set(0.26, 0.56, 0);
     this.torso.add(this.rightArm.upper);
 
-    // Legs
     this.leftLeg = this.createLimb(0.47, 0.47, 0.095, 0.072, bodyMat, trackGeo, false);
     this.leftLeg.upper.position.set(-0.12, -0.04, 0);
     this.pelvis.add(this.leftLeg.upper);
@@ -146,7 +191,6 @@ export class ArticulatedFigure {
     this.rightLeg.upper.position.set(0.12, -0.04, 0);
     this.pelvis.add(this.rightLeg.upper);
 
-    // Attachable Articulated Feathered Wings (for Icarus / winged stories)
     this.wingsGroup = new THREE.Group();
     this.wingsGroup.position.set(0, 0.5, -0.14);
     this.torso.add(this.wingsGroup);
@@ -155,6 +199,13 @@ export class ArticulatedFigure {
     this.rightWing = this.createWing(1, wingMat, trackGeo);
     this.wingsGroup.add(this.leftWing.root, this.rightWing.root);
     this.wingsGroup.visible = false;
+
+    // Tag every mesh for G-Buffer foreground/hero separation
+    this.root.traverse((obj) => {
+      if ((obj as THREE.Mesh).isMesh) {
+        obj.userData.isHero = true;
+      }
+    });
   }
 
   private createLimb(
@@ -193,7 +244,6 @@ export class ArticulatedFigure {
     lower.add(lMesh);
 
     if (isArm) {
-      // Sculpted open hand silhouette (readable when reaching toward the sun!)
       const hand = new THREE.Mesh(
         trackGeo(new THREE.SphereGeometry(lowerRad * 1.1, 10, 8)),
         mat,
@@ -221,7 +271,6 @@ export class ArticulatedFigure {
     const root = new THREE.Group();
     root.position.set(side * 0.14, 0, 0);
 
-    // Inner wing spar
     const innerSpar = new THREE.Mesh(
       trackGeo(new THREE.BoxGeometry(0.85, 0.07, 0.07)),
       mat,
@@ -242,11 +291,10 @@ export class ArticulatedFigure {
     outerSpar.rotation.z = -side * 0.08;
     outer.add(outerSpar);
 
-    // Sculpted layered primary & secondary feather blades
     const feathers: THREE.Mesh[] = [];
     const featherGeo = trackGeo(new THREE.ConeGeometry(0.085, 0.88, 6));
     featherGeo.scale(1.0, 1.0, 0.25);
-    featherGeo.rotateZ(Math.PI); // tip points downward
+    featherGeo.rotateZ(Math.PI);
     featherGeo.translate(0, -0.44, 0);
 
     for (let i = 0; i < 6; i++) {
@@ -300,7 +348,6 @@ export class ArticulatedFigure {
     this.resetPose();
     const p = Math.max(0, Math.min(1, actProgress));
 
-    // Cape wind animation
     for (let i = 0; i < this.capePanels.length; i++) {
       const cp = this.capePanels[i];
       cp.rotation.x =
@@ -340,9 +387,8 @@ export class ArticulatedFigure {
         this.pelvis.position.y = 1.04 + Math.abs(c) * 0.09;
         this.torso.rotation.x = 0.24;
         this.torso.rotation.y = -s * 0.14;
-        this.headGroup.rotation.x = -0.22; // looking upward toward summit
+        this.headGroup.rotation.x = -0.22;
 
-        // Higher knee drive for climbing stairs
         this.leftLeg.upper.rotation.x = -0.35 + s * 0.68;
         this.leftLeg.lower.rotation.x = 0.35 + Math.max(0, -s * 0.7);
         this.rightLeg.upper.rotation.x = -0.35 - s * 0.68;
@@ -361,7 +407,6 @@ export class ArticulatedFigure {
         this.torso.rotation.x = -0.1 * rise;
         this.headGroup.rotation.x = -0.26 * rise + breathe;
 
-        // Both arms rise gradually toward the sky in victory
         this.leftArm.upper.rotation.set(-0.4 - rise * 2.15, 0, 0.35 + rise * 0.25);
         this.leftArm.lower.rotation.x = -0.25 + rise * 0.15;
         this.rightArm.upper.rotation.set(-0.4 - rise * 2.15, 0, -0.35 - rise * 0.25);
@@ -373,15 +418,13 @@ export class ArticulatedFigure {
         const flap = Math.sin(t * 2.35);
         this.pelvis.position.y = 1.15 + Math.sin(t * 2.35 - 0.5) * 0.14;
         this.torso.rotation.x = 0.28 + emotionalLift * 0.12;
-        this.headGroup.rotation.x = -0.34; // gazing upward
+        this.headGroup.rotation.x = -0.34;
 
-        // Trailing legs in flight
         this.leftLeg.upper.rotation.x = 0.25 + Math.sin(t * 1.8) * 0.1;
         this.leftLeg.lower.rotation.x = 0.22;
         this.rightLeg.upper.rotation.x = 0.35 - Math.sin(t * 1.8) * 0.1;
         this.rightLeg.lower.rotation.x = 0.28;
 
-        // Arms swept gracefully outward
         this.leftArm.upper.rotation.set(0.35, 0, 0.42 + flap * 0.18);
         this.rightArm.upper.rotation.set(0.35, 0, -0.42 - flap * 0.18);
 
@@ -395,12 +438,10 @@ export class ArticulatedFigure {
         this.pelvis.position.y = 1.18 + Math.sin(t * 2.2) * 0.08;
         this.torso.rotation.x = 0.18;
         this.torso.rotation.y = -0.22;
-        this.headGroup.rotation.x = -0.48; // looking straight up into the sun
+        this.headGroup.rotation.x = -0.48;
 
-        // Right arm stretched all the way up/forward trying to touch the sun
         this.rightArm.upper.rotation.set(-2.55 * reachAmt, 0, -0.18);
         this.rightArm.lower.rotation.x = -0.06;
-        // Left arm balancing behind
         this.leftArm.upper.rotation.set(0.55, 0, 0.48);
         this.leftArm.lower.rotation.x = -0.35;
 
@@ -414,14 +455,12 @@ export class ArticulatedFigure {
       }
 
       case 'fall': {
-        // Slow-motion weightless tumble backward as wings give way
         const tumble = Math.sin(t * 1.1) * 0.14;
         this.pelvis.position.y = 1.05;
         this.pelvis.rotation.x = -0.78 - p * 0.32 + tumble;
         this.torso.rotation.x = -0.24;
-        this.headGroup.rotation.x = -0.42; // still looking up toward the sun receding above
+        this.headGroup.rotation.x = -0.42;
 
-        // Arms reaching helplessly upward toward the sky
         this.leftArm.upper.rotation.set(-2.1 + Math.sin(t * 2.8) * 0.2, 0, 0.45);
         this.leftArm.lower.rotation.x = -0.35;
         this.rightArm.upper.rotation.set(-2.35 + Math.cos(t * 2.6) * 0.2, 0, -0.38);
