@@ -1,14 +1,14 @@
 import { sampleTrackAt } from '../audio/analyzer.ts';
-import type { AnalyzedTrack, SectionType } from '../audio/types.ts';
-import {
-  blendGrids,
-  createAsciiGrid,
-  type AsciiGrid,
-  type TransitionType,
-} from './grid.ts';
-import type { AsciiCanvasRenderer } from './renderer.ts';
-import { SCENES, type SceneId } from './scenes/index.ts';
+import type { AnalyzedTrack, MoodProfile, SectionType } from '../audio/types.ts';
+import { CINEMA_SCENES, type CinemaSceneId } from '../engine/shaders/scenes.ts';
+import type {
+  AsciiRenderMode,
+  WebGLAsciiEngine,
+} from '../engine/webglPipeline.ts';
+import type { TransitionType } from './grid.ts';
 import type { CharsetId, ThemeId } from './themes.ts';
+
+export type SceneId = CinemaSceneId;
 
 export interface SceneCue {
   id: number;
@@ -27,8 +27,13 @@ export interface StudioVisualConfig {
   lockedSceneId: SceneId;
   themeId: ThemeId;
   charsetId: CharsetId;
+  asciiMode: AsciiRenderMode;
   aspectRatio: AspectRatioId;
   densityCols: number;
+  contrast: number;
+  edgeDetail: number;
+  trails: number;
+  grain: number;
   reactivity: number;
   speed: number;
   glow: number;
@@ -37,13 +42,42 @@ export interface StudioVisualConfig {
   showHud: boolean;
 }
 
-const SECTION_POOLS: Record<SectionType, SceneId[]> = {
-  intro: ['plasma', 'horizon', 'mandala'],
-  verse: ['horizon', 'tunnel', 'matrix', 'mandala'],
-  buildup: ['tunnel', 'matrix', 'reactor'],
-  drop: ['raymarch', 'reactor', 'particles', 'tunnel'],
-  breakdown: ['mandala', 'plasma', 'horizon'],
-  outro: ['horizon', 'particles', 'plasma'],
+const SECTION_POOLS_BY_MOOD: Record<
+  MoodProfile,
+  Record<SectionType, SceneId[]>
+> = {
+  atmospheric: {
+    intro: ['ribbon', 'bloom', 'topography'],
+    verse: ['ribbon', 'chrome', 'topography', 'bloom'],
+    buildup: ['monolith', 'singularity', 'ribbon'],
+    drop: ['chrome', 'singularity', 'bloom', 'cathedral'],
+    breakdown: ['ribbon', 'bloom', 'topography'],
+    outro: ['ribbon', 'topography', 'bloom'],
+  },
+  groove: {
+    intro: ['topography', 'ribbon', 'chrome'],
+    verse: ['chrome', 'ribbon', 'topography', 'monolith'],
+    buildup: ['monolith', 'origami', 'singularity'],
+    drop: ['chrome', 'origami', 'singularity', 'monolith'],
+    breakdown: ['ribbon', 'bloom', 'topography'],
+    outro: ['topography', 'ribbon', 'bloom'],
+  },
+  cinematic: {
+    intro: ['topography', 'monolith', 'ribbon'],
+    verse: ['monolith', 'chrome', 'topography'],
+    buildup: ['cathedral', 'singularity', 'monolith'],
+    drop: ['cathedral', 'singularity', 'origami', 'chrome'],
+    breakdown: ['bloom', 'ribbon', 'topography'],
+    outro: ['topography', 'singularity', 'ribbon'],
+  },
+  energetic: {
+    intro: ['topography', 'monolith', 'origami'],
+    verse: ['monolith', 'chrome', 'origami', 'cathedral'],
+    buildup: ['cathedral', 'origami', 'singularity'],
+    drop: ['cathedral', 'origami', 'singularity', 'chrome'],
+    breakdown: ['ribbon', 'bloom', 'chrome'],
+    outro: ['topography', 'ribbon', 'singularity'],
+  },
 };
 
 const TRANSITION_ORDER: TransitionType[] = [
@@ -61,7 +95,7 @@ function seededPick(seed: number, step: number): number {
 
 /**
  * Generates a continuous, gap-free storyboard of SceneCues spanning [0, track.duration].
- * Long sections (>10s) are subdivided on 4-bar boundaries for dynamic visual pacing.
+ * Chooses cinema scenes tailored to both musical structure and track mood.
  */
 export function generateStoryboard(
   track: AnalyzedTrack,
@@ -70,6 +104,7 @@ export function generateStoryboard(
   const cues: SceneCue[] = [];
   const barDur = Math.max(1.2, (60 / track.bpm) * 4);
   const splitDur = barDur * 4;
+  const moodPools = SECTION_POOLS_BY_MOOD[track.mood] ?? SECTION_POOLS_BY_MOOD.groove;
 
   let cueId = 0;
   let lastScene: SceneId | null = null;
@@ -78,7 +113,6 @@ export function generateStoryboard(
     const secDur = sec.endTime - sec.startTime;
     if (secDur <= 0.01) continue;
 
-    // Split long sections on ~4-bar chunks
     const subCount =
       secDur > Math.max(10, splitDur * 1.35)
         ? Math.max(2, Math.round(secDur / splitDur))
@@ -88,7 +122,7 @@ export function generateStoryboard(
     for (let s = 0; s < subCount; s++) {
       const startTime = sec.startTime + s * chunkDur;
       const endTime = s === subCount - 1 ? sec.endTime : sec.startTime + (s + 1) * chunkDur;
-      const pool = SECTION_POOLS[sec.type] ?? SECTION_POOLS.verse;
+      const pool = moodPools[sec.type] ?? moodPools.verse;
 
       const offset = Math.floor(seededPick(seed, cueId + 1) * pool.length);
       let chosen = pool[offset % pool.length];
@@ -98,7 +132,7 @@ export function generateStoryboard(
 
       const transIdx = Math.floor(seededPick(seed + 77, cueId + 3) * TRANSITION_ORDER.length);
       const transition = cueId === 0 ? 'crossfade' : TRANSITION_ORDER[transIdx];
-      const transitionDuration = Math.min(0.85, Math.max(0.25, (endTime - startTime) * 0.22));
+      const transitionDuration = Math.min(0.95, Math.max(0.3, (endTime - startTime) * 0.22));
 
       cues.push({
         id: cueId++,
@@ -119,7 +153,7 @@ export function generateStoryboard(
       id: 0,
       startTime: 0,
       endTime: Math.max(0.1, track.duration),
-      sceneId: 'raymarch',
+      sceneId: 'chrome',
       sectionType: 'drop',
       transition: 'crossfade',
       transitionDuration: 0.4,
@@ -135,36 +169,35 @@ export function generateStoryboard(
 export function computeGridDimensions(
   aspectRatio: AspectRatioId,
   densityCols: number,
+  width?: number,
+  height?: number,
 ): { cols: number; rows: number } {
-  const cols = Math.max(32, Math.min(180, Math.round(densityCols)));
-  // Character cells are roughly ~1:1.9 (width:height), so rows scale accordingly
-  const ratioNum =
-    aspectRatio === '16:9' ? 9 / 16 : aspectRatio === '1:1' ? 1 : 16 / 9;
-  const rows = Math.max(18, Math.round((cols * ratioNum) / 1.9));
+  const cols = Math.max(40, Math.min(180, Math.round(densityCols)));
+  // Match exact pixel aspect ratio when available, accounting for 2:3 glyph aspect ratio (cellW/cellH ~ 0.6)
+  const frameRatio =
+    width && height && width > 0
+      ? height / width
+      : aspectRatio === '16:9'
+        ? 9 / 16
+        : aspectRatio === '1:1'
+          ? 1
+          : 16 / 9;
+  const rows = Math.max(20, Math.round(cols * frameRatio * 0.6));
   return { cols, rows };
 }
 
 export class VideoFrameCompositor {
-  private gridA: AsciiGrid | null = null;
-  private gridB: AsciiGrid | null = null;
-  private gridOut: AsciiGrid | null = null;
-
-  private ensureGrids(cols: number, rows: number): void {
-    if (!this.gridA || this.gridA.cols !== cols || this.gridA.rows !== rows) {
-      this.gridA = createAsciiGrid(cols, rows);
-      this.gridB = createAsciiGrid(cols, rows);
-      this.gridOut = createAsciiGrid(cols, rows);
-    }
-  }
-
-  public getCueAt(cues: SceneCue[], time: number): { cue: SceneCue; prevCue: SceneCue | null; index: number } {
+  public getCueAt(
+    cues: SceneCue[],
+    time: number,
+  ): { cue: SceneCue; prevCue: SceneCue | null; index: number } {
     if (cues.length === 0) {
       return {
         cue: {
           id: 0,
           startTime: 0,
           endTime: 10,
-          sceneId: 'plasma',
+          sceneId: 'chrome',
           sectionType: 'intro',
           transition: 'crossfade',
           transitionDuration: 0.4,
@@ -192,82 +225,72 @@ export class VideoFrameCompositor {
     cues: SceneCue[];
     time: number;
     config: StudioVisualConfig;
-    renderer: AsciiCanvasRenderer;
+    engine: WebGLAsciiEngine;
   }): SceneCue {
-    const { targetCtx, width, height, track, cues, time, config, renderer } = params;
-    const { cols, rows } = computeGridDimensions(config.aspectRatio, config.densityCols);
-    this.ensureGrids(cols, rows);
-
-    const gridA = this.gridA!;
-    const gridB = this.gridB!;
-    const gridOut = this.gridOut!;
+    const { targetCtx, width, height, track, cues, time, config, engine } = params;
+    const { cols, rows } = computeGridDimensions(
+      config.aspectRatio,
+      config.densityCols,
+      width,
+      height,
+    );
 
     const frame = sampleTrackAt(track, time);
     const { cue, prevCue } = this.getCueAt(cues, time);
 
     let activeSceneId: SceneId = cue.sceneId;
-    let finalGrid = gridA;
+    let prevSceneId: SceneId | null = null;
+    let transProgress = 1;
 
     if (config.mode === 'single') {
       activeSceneId = config.lockedSceneId;
-      SCENES[activeSceneId].render(gridA, {
-        time,
-        track,
-        frame,
-        seed: track.seed,
-        reactivity: config.reactivity,
-        speed: config.speed,
-      });
     } else {
       const elapsedInCue = time - cue.startTime;
-      const inTransition =
-        prevCue !== null &&
+      if (
+        prevCue &&
         prevCue.sceneId !== cue.sceneId &&
         elapsedInCue >= 0 &&
-        elapsedInCue < cue.transitionDuration;
-
-      if (inTransition && prevCue) {
-        const tNorm = elapsedInCue / Math.max(0.05, cue.transitionDuration);
-        SCENES[prevCue.sceneId].render(gridA, {
-          time,
-          track,
-          frame,
-          seed: track.seed,
-          reactivity: config.reactivity,
-          speed: config.speed,
-        });
-        SCENES[cue.sceneId].render(gridB, {
-          time,
-          track,
-          frame,
-          seed: track.seed,
-          reactivity: config.reactivity,
-          speed: config.speed,
-        });
-        blendGrids(gridA, gridB, tNorm, cue.transition, gridOut);
-        finalGrid = gridOut;
-      } else {
-        SCENES[cue.sceneId].render(gridA, {
-          time,
-          track,
-          frame,
-          seed: track.seed,
-          reactivity: config.reactivity,
-          speed: config.speed,
-        });
+        elapsedInCue < cue.transitionDuration
+      ) {
+        prevSceneId = prevCue.sceneId;
+        transProgress = elapsedInCue / Math.max(0.05, cue.transitionDuration);
       }
     }
 
-    renderer.render(targetCtx, width, height, finalGrid, frame, {
+    engine.render({
+      width,
+      height,
+      cols,
+      rows,
+      time,
+      track,
+      frame,
+      sceneId: activeSceneId,
+      prevSceneId,
+      transitionProgress: transProgress,
+      transitionType: cue.transition,
       themeId: config.themeId,
       charsetId: config.charsetId,
+      asciiMode: config.asciiMode,
+      contrast: config.contrast,
+      edgeDetail: config.edgeDetail,
+      trails: config.trails,
       glow: config.glow,
+      grain: config.grain,
       scanlines: config.scanlines,
       glitch: config.glitch,
+      reactivity: config.reactivity,
+      speed: config.speed,
+    });
+
+    engine.drawCompositeTo2D(targetCtx, width, height, {
       showHud: config.showHud,
+      themeId: config.themeId,
       trackName: track.name,
       bpm: track.bpm,
-      sceneName: SCENES[activeSceneId].name,
+      mood: track.mood,
+      sceneName: CINEMA_SCENES[activeSceneId].name,
+      progress01: time / Math.max(0.01, track.duration),
     });
 
     return cue;

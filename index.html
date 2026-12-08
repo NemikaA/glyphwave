@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>GlyphWave — Procedural ASCII Music Video Studio</title>
+    <title>GlyphWave — Cinema WebGL2 ASCII Music Video Studio</title>
   </head>
   <body>
     <div id="app" class="studio-shell">
@@ -12,13 +12,13 @@
           <span class="brand-glyph" aria-hidden="true">▓</span>
           <div class="brand-text">
             <span class="brand-name">GLYPHWAVE</span>
-            <span class="brand-sub">CODE-DRIVEN ASCII VIDEO ENGINE</span>
+            <span class="brand-sub">WEBGL2 EDGE + 6D SHAPE ASCII ENGINE</span>
           </div>
         </div>
 
         <div class="track-pill" id="track-pill">
           <span class="pill-dot" id="pill-dot"></span>
-          <span id="track-status-text">No audio loaded — drop a file or try Demo Track</span>
+          <span id="track-status-text">No audio loaded — drop a file or try a Demo Track</span>
         </div>
 
         <div class="header-actions">
@@ -31,8 +31,11 @@
           <button type="button" id="btn-upload" class="btn btn-secondary">
             Upload Music
           </button>
-          <button type="button" id="btn-demo" class="btn btn-ghost">
-            Demo Track
+          <button type="button" id="btn-demo-rnb" class="btn btn-ghost">
+            Demo: R&amp;B
+          </button>
+          <button type="button" id="btn-demo-synth" class="btn btn-ghost">
+            Demo: Synth
           </button>
           <button type="button" id="btn-export" class="btn btn-primary" disabled>
             Export Video
@@ -64,21 +67,26 @@
               <div class="drop-prompt" id="drop-prompt">
                 <div class="drop-card">
                   <div class="drop-ascii" aria-hidden="true">
-                    ╔══════════════════════════════╗<br />
-                    ║  ▓▓▓  GLYPHWAVE STUDIO  ▓▓▓  ║<br />
-                    ╚══════════════════════════════╝
+                    ╔════════════════════════════════════╗<br />
+                    ║  ▓▓  GLYPHWAVE CINEMA STUDIO   ▓▓  ║<br />
+                    ╚════════════════════════════════════╝
                   </div>
-                  <h2>Drop your music file here</h2>
+                  <h2>Drop any music track here</h2>
                   <p>
-                    Pure TypeScript DSP + procedural math shaders generate an
-                    auto-choreographed 60fps ASCII music video — zero ML weights.
+                    Real-time WebGL2 raymarched 3D scenes rendered through Acerola
+                    Sobel directional edges, Alex Harri 6D shape-vectors &amp;
+                    optical motion trails — tailored for R&amp;B, pop, indie, hip-hop
+                    &amp; electronic music.
                   </p>
                   <div class="drop-actions">
                     <button type="button" id="btn-drop-upload" class="btn btn-primary">
                       Choose MP3 / WAV / OGG
                     </button>
-                    <button type="button" id="btn-drop-demo" class="btn btn-secondary">
-                      Play Built-in Synthwave Demo
+                    <button type="button" id="btn-drop-rnb" class="btn btn-secondary">
+                      Try 96 BPM R&amp;B Groove
+                    </button>
+                    <button type="button" id="btn-drop-synth" class="btn btn-ghost">
+                      Try 124 BPM Synthwave
                     </button>
                   </div>
                 </div>
@@ -166,14 +174,26 @@
           </div>
 
           <div class="panel-group">
-            <h3>ASCII &amp; Motion</h3>
+            <h3>ASCII Pipeline</h3>
+
+            <div class="segmented compact" id="ascii-mode-segmented">
+              <button type="button" class="seg-btn active" data-asciimode="pro-edge-shape">
+                Edge+6D Pro
+              </button>
+              <button type="button" class="seg-btn" data-asciimode="shape-6d">
+                6D Shape
+              </button>
+              <button type="button" class="seg-btn" data-asciimode="classic-luma">
+                Classic
+              </button>
+            </div>
 
             <div class="control-row">
-              <span class="control-label">Aspect Ratio</span>
+              <span class="control-label">Format</span>
               <div class="segmented compact" id="ratio-segmented">
-                <button type="button" class="seg-btn active" data-ratio="16:9">16:9</button>
+                <button type="button" class="seg-btn active" data-ratio="16:9">16:9 Cinema</button>
                 <button type="button" class="seg-btn" data-ratio="1:1">1:1</button>
-                <button type="button" class="seg-btn" data-ratio="9:16">9:16</button>
+                <button type="button" class="seg-btn" data-ratio="9:16">9:16 Reel</button>
               </div>
             </div>
 
@@ -185,9 +205,33 @@
             <label class="slider-row">
               <div class="slider-head">
                 <span>Grid Density</span>
-                <span id="val-density" class="slider-val">104 cols</span>
+                <span id="val-density" class="slider-val">96 cols</span>
               </div>
-              <input type="range" id="slider-density" min="48" max="150" step="2" value="104" />
+              <input type="range" id="slider-density" min="48" max="150" step="2" value="96" />
+            </label>
+
+            <label class="slider-row">
+              <div class="slider-head">
+                <span>Ink Contrast</span>
+                <span id="val-contrast" class="slider-val">2.15×</span>
+              </div>
+              <input type="range" id="slider-contrast" min="1.0" max="3.2" step="0.05" value="2.15" />
+            </label>
+
+            <label class="slider-row">
+              <div class="slider-head">
+                <span>Edge Strokes (/|\-)</span>
+                <span id="val-edge" class="slider-val">75%</span>
+              </div>
+              <input type="range" id="slider-edge" min="0" max="1" step="0.05" value="0.75" />
+            </label>
+
+            <label class="slider-row">
+              <div class="slider-head">
+                <span>Motion Trails</span>
+                <span id="val-trails" class="slider-val">42%</span>
+              </div>
+              <input type="range" id="slider-trails" min="0" max="0.82" step="0.02" value="0.42" />
             </label>
 
             <label class="slider-row">
@@ -208,25 +252,33 @@
           </div>
 
           <div class="panel-group">
-            <h3>Post FX</h3>
+            <h3>Cinema Post FX</h3>
             <label class="slider-row">
               <div class="slider-head">
                 <span>Phosphor Bloom</span>
-                <span id="val-glow" class="slider-val">60%</span>
+                <span id="val-glow" class="slider-val">32%</span>
               </div>
-              <input type="range" id="slider-glow" min="0" max="1" step="0.05" value="0.6" />
+              <input type="range" id="slider-glow" min="0" max="1" step="0.05" value="0.32" />
+            </label>
+
+            <label class="slider-row">
+              <div class="slider-head">
+                <span>35mm Grain</span>
+                <span id="val-grain" class="slider-val">12%</span>
+              </div>
+              <input type="range" id="slider-grain" min="0" max="0.35" step="0.02" value="0.12" />
             </label>
 
             <label class="toggle-row">
-              <span>CRT Scanlines &amp; Vignette</span>
-              <input type="checkbox" id="toggle-scanlines" checked />
+              <span>CRT Scanlines</span>
+              <input type="checkbox" id="toggle-scanlines" />
             </label>
             <label class="toggle-row">
-              <span>Beat Chromatic &amp; Glitch</span>
+              <span>Beat Chromatic Split</span>
               <input type="checkbox" id="toggle-glitch" checked />
             </label>
             <label class="toggle-row">
-              <span>Video Title Watermark</span>
+              <span>Editorial Frame &amp; Title</span>
               <input type="checkbox" id="toggle-hud" checked />
             </label>
           </div>

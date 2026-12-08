@@ -1,6 +1,8 @@
 import { analyzeAudioBuffer, sampleTrackAt } from './audio/analyzer.ts';
-import { createDemoTrack } from './audio/demoTrack.ts';
+import { createDemoTrack, type DemoTrackId } from './audio/demoTrack.ts';
 import type { AnalyzedTrack } from './audio/types.ts';
+import { WebGLAsciiEngine, type AsciiRenderMode } from './engine/webglPipeline.ts';
+import { CINEMA_SCENES, CINEMA_SCENE_LIST } from './engine/shaders/scenes.ts';
 import {
   exportAsciiVideo,
   isWebCodecsAvailable,
@@ -21,8 +23,6 @@ import {
   type SceneCue,
   type StudioVisualConfig,
 } from './visuals/choreographer.ts';
-import { AsciiCanvasRenderer } from './visuals/renderer.ts';
-import { SCENES, SCENE_LIST } from './visuals/scenes/index.ts';
 import {
   CHARSET_LIST,
   THEMES,
@@ -42,8 +42,10 @@ const dropPrompt = document.getElementById('drop-prompt') as HTMLElement;
 const audioFileInput = document.getElementById('audio-file-input') as HTMLInputElement;
 const btnUpload = document.getElementById('btn-upload') as HTMLButtonElement;
 const btnDropUpload = document.getElementById('btn-drop-upload') as HTMLButtonElement;
-const btnDemo = document.getElementById('btn-demo') as HTMLButtonElement;
-const btnDropDemo = document.getElementById('btn-drop-demo') as HTMLButtonElement;
+const btnDemoRnb = document.getElementById('btn-demo-rnb') as HTMLButtonElement;
+const btnDemoSynth = document.getElementById('btn-demo-synth') as HTMLButtonElement;
+const btnDropRnb = document.getElementById('btn-drop-rnb') as HTMLButtonElement;
+const btnDropSynth = document.getElementById('btn-drop-synth') as HTMLButtonElement;
 const btnExport = document.getElementById('btn-export') as HTMLButtonElement;
 const btnFullscreen = document.getElementById('btn-fullscreen') as HTMLButtonElement;
 
@@ -63,17 +65,26 @@ const btnRemix = document.getElementById('btn-remix') as HTMLButtonElement;
 const modeSegmented = document.getElementById('mode-segmented') as HTMLElement;
 const sceneGrid = document.getElementById('scene-grid') as HTMLElement;
 const themeGrid = document.getElementById('theme-grid') as HTMLElement;
+const asciiModeSegmented = document.getElementById('ascii-mode-segmented') as HTMLElement;
 const ratioSegmented = document.getElementById('ratio-segmented') as HTMLElement;
 const charsetSelect = document.getElementById('charset-select') as HTMLSelectElement;
 
 const sliderDensity = document.getElementById('slider-density') as HTMLInputElement;
 const valDensity = document.getElementById('val-density') as HTMLElement;
+const sliderContrast = document.getElementById('slider-contrast') as HTMLInputElement;
+const valContrast = document.getElementById('val-contrast') as HTMLElement;
+const sliderEdge = document.getElementById('slider-edge') as HTMLInputElement;
+const valEdge = document.getElementById('val-edge') as HTMLElement;
+const sliderTrails = document.getElementById('slider-trails') as HTMLInputElement;
+const valTrails = document.getElementById('val-trails') as HTMLElement;
 const sliderReactivity = document.getElementById('slider-reactivity') as HTMLInputElement;
 const valReactivity = document.getElementById('val-reactivity') as HTMLElement;
 const sliderSpeed = document.getElementById('slider-speed') as HTMLInputElement;
 const valSpeed = document.getElementById('val-speed') as HTMLElement;
 const sliderGlow = document.getElementById('slider-glow') as HTMLInputElement;
 const valGlow = document.getElementById('val-glow') as HTMLElement;
+const sliderGrain = document.getElementById('slider-grain') as HTMLInputElement;
+const valGrain = document.getElementById('val-grain') as HTMLElement;
 
 const toggleScanlines = document.getElementById('toggle-scanlines') as HTMLInputElement;
 const toggleGlitch = document.getElementById('toggle-glitch') as HTMLInputElement;
@@ -95,20 +106,25 @@ const exportEtaMsg = document.getElementById('export-eta-msg') as HTMLElement;
 const exportErrorEl = document.getElementById('export-error') as HTMLElement;
 
 // Engine & State
-const renderer = new AsciiCanvasRenderer();
+const engine = new WebGLAsciiEngine();
 const compositor = new VideoFrameCompositor();
 
 const visualConfig: StudioVisualConfig = {
   mode: 'auto',
-  lockedSceneId: 'raymarch',
-  themeId: 'cyber-neon',
-  charsetId: 'classic',
+  lockedSceneId: 'chrome',
+  themeId: 'editorial-noir',
+  charsetId: 'editorial',
+  asciiMode: 'pro-edge-shape',
   aspectRatio: '16:9',
-  densityCols: 104,
+  densityCols: 96,
+  contrast: 2.15,
+  edgeDetail: 0.75,
+  trails: 0.42,
+  grain: 0.12,
   reactivity: 1.15,
   speed: 1.0,
-  glow: 0.6,
-  scanlines: true,
+  glow: 0.32,
+  scanlines: false,
   glitch: true,
   showHud: true,
 };
@@ -179,6 +195,7 @@ async function startPlayback(): Promise<void> {
 
   if (playOffset >= currentTrack.duration - 0.05) {
     playOffset = 0;
+    engine.resetFeedback();
   }
 
   stopSourceNode();
@@ -220,6 +237,7 @@ function seekTo(time: number): void {
     isPlaying = false;
   }
   playOffset = clamped;
+  engine.resetFeedback();
   if (wasPlaying) {
     void startPlayback();
   } else {
@@ -242,8 +260,8 @@ function syncStoryboardUI(): void {
       const idx = cues.findIndex((c) => c.id === cueId);
       if (idx === -1) return;
       const curScene = cues[idx].sceneId;
-      const curPos = SCENE_LIST.findIndex((s) => s.id === curScene);
-      const nextScene = SCENE_LIST[(curPos + 1) % SCENE_LIST.length].id;
+      const curPos = CINEMA_SCENE_LIST.findIndex((s) => s.id === curScene);
+      const nextScene = CINEMA_SCENE_LIST[(curPos + 1) % CINEMA_SCENE_LIST.length].id;
       cues[idx].sceneId = nextScene;
       syncStoryboardUI();
       renderPreviewOnce();
@@ -256,6 +274,7 @@ function loadAnalyzedTrack(track: AnalyzedTrack, autoPlay = true): void {
   currentTrack = track;
   playOffset = 0;
   remixSalt = 0;
+  engine.resetFeedback();
   cues = generateStoryboard(track, track.seed);
   activeCueId = cues[0]?.id ?? null;
 
@@ -264,7 +283,7 @@ function loadAnalyzedTrack(track: AnalyzedTrack, autoPlay = true): void {
   btnExport.disabled = false;
   btnRemix.disabled = false;
   pillDot.classList.add('active');
-  trackStatusText.textContent = `${track.name} · ${formatTimecode(track.duration)} · ${track.bpm} BPM`;
+  trackStatusText.textContent = `${track.name} · ${formatTimecode(track.duration)} · ${track.bpm} BPM · ${track.mood.toUpperCase()}`;
 
   syncStoryboardUI();
   renderPreviewOnce();
@@ -289,12 +308,16 @@ async function handleUploadedFile(file: File): Promise<void> {
   }
 }
 
-function handleLoadDemo(): void {
+function handleLoadDemo(demoId: DemoTrackId): void {
   const ctx = ensureAudioContext();
   ctx.resume().catch(() => {});
-  trackStatusText.textContent = 'Synthesizing 124 BPM Demo Track...';
-  const buffer = createDemoTrack(ctx);
-  const analyzed = analyzeAudioBuffer(buffer, 'Neon Pulse (124 BPM Demo)');
+  const label =
+    demoId === 'midnight-rnb'
+      ? 'Midnight Velvet (96 BPM R&B Demo)'
+      : 'Neon Pulse (124 BPM Synthwave Demo)';
+  trackStatusText.textContent = `Synthesizing ${label}...`;
+  const buffer = createDemoTrack(ctx, demoId);
+  const analyzed = analyzeAudioBuffer(buffer, label);
   loadAnalyzedTrack(analyzed, true);
 }
 
@@ -303,7 +326,6 @@ function syncCanvasResolution(): { width: number; height: number } {
   const dpr = Math.min(2, window.devicePixelRatio || 1);
   const w = Math.max(320, Math.round(rect.width * dpr));
   const h = Math.max(200, Math.round(rect.height * dpr));
-  // Ensure even dimensions
   const ew = w & ~1;
   const eh = h & ~1;
   if (asciiCanvas.width !== ew || asciiCanvas.height !== eh) {
@@ -331,17 +353,16 @@ function renderPreviewOnce(): void {
     cues,
     time: t,
     config: visualConfig,
-    renderer,
+    engine,
   });
 
   const frame = sampleTrackAt(currentTrack, t);
 
-  // Update HUD & Timeline UI
   timecodeEl.textContent = `${formatTimecode(t)} / ${formatTimecode(currentTrack.duration)}`;
   hudSection.textContent = cue.sectionType.toUpperCase();
   const activeSceneId =
     visualConfig.mode === 'single' ? visualConfig.lockedSceneId : cue.sceneId;
-  hudScene.textContent = SCENES[activeSceneId].name.toUpperCase();
+  hudScene.textContent = CINEMA_SCENES[activeSceneId].name.toUpperCase();
 
   beatLabel.textContent = `BEAT ${(frame.beatIndex % 4) + 1} · BAR ${frame.barIndex + 1}`;
   if (frame.beatIndex !== lastBeatFlash && (frame.isKick || frame.beatPhase < 0.2)) {
@@ -368,9 +389,8 @@ function animationLoop(): void {
 }
 
 function initSidebarControls(): void {
-  // 8 Scene chips
   sceneGrid.innerHTML = '';
-  for (const scene of SCENE_LIST) {
+  for (const scene of CINEMA_SCENE_LIST) {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = `scene-chip${scene.id === visualConfig.lockedSceneId ? ' active' : ''}`;
@@ -386,7 +406,6 @@ function initSidebarControls(): void {
     sceneGrid.appendChild(btn);
   }
 
-  // 6 Theme swatches
   themeGrid.innerHTML = '';
   for (const theme of THEME_LIST) {
     const btn = document.createElement('button');
@@ -410,9 +429,12 @@ function initSidebarControls(): void {
       visualConfig.themeId = theme.id as ThemeId;
       visualConfig.scanlines = theme.defaultScanlines;
       visualConfig.glow = theme.defaultGlow;
+      visualConfig.contrast = theme.defaultContrast;
       toggleScanlines.checked = visualConfig.scanlines;
       sliderGlow.value = String(visualConfig.glow);
       valGlow.textContent = `${Math.round(visualConfig.glow * 100)}%`;
+      sliderContrast.value = String(visualConfig.contrast);
+      valContrast.textContent = `${visualConfig.contrast.toFixed(2)}×`;
 
       themeGrid.querySelectorAll('.theme-btn').forEach((el) => {
         el.classList.toggle('active', (el as HTMLElement).dataset.theme === theme.id);
@@ -421,7 +443,6 @@ function initSidebarControls(): void {
     themeGrid.appendChild(btn);
   }
 
-  // Charsets
   charsetSelect.innerHTML = '';
   for (const cs of CHARSET_LIST) {
     const opt = document.createElement('option');
@@ -465,8 +486,10 @@ audioFileInput.addEventListener('change', () => {
   }
 });
 
-btnDemo.addEventListener('click', handleLoadDemo);
-btnDropDemo.addEventListener('click', handleLoadDemo);
+btnDemoRnb.addEventListener('click', () => handleLoadDemo('midnight-rnb'));
+btnDropRnb.addEventListener('click', () => handleLoadDemo('midnight-rnb'));
+btnDemoSynth.addEventListener('click', () => handleLoadDemo('neon-synthwave'));
+btnDropSynth.addEventListener('click', () => handleLoadDemo('neon-synthwave'));
 
 btnPlay.addEventListener('click', () => {
   if (!currentTrack) return;
@@ -509,7 +532,6 @@ btnFullscreen.addEventListener('click', () => {
   }
 });
 
-// Drag and Drop Audio
 stageWrapper.addEventListener('dragover', (e) => {
   e.preventDefault();
   stageWrapper.classList.add('drag-over');
@@ -532,6 +554,16 @@ modeSegmented.addEventListener('click', (e) => {
   syncSceneChips();
 });
 
+asciiModeSegmented.addEventListener('click', (e) => {
+  const btn = (e.target as HTMLElement).closest('.seg-btn') as HTMLElement | null;
+  if (!btn?.dataset.asciimode) return;
+  const mode = btn.dataset.asciimode as AsciiRenderMode;
+  visualConfig.asciiMode = mode;
+  asciiModeSegmented.querySelectorAll('.seg-btn').forEach((el) => {
+    el.classList.toggle('active', (el as HTMLElement).dataset.asciimode === mode);
+  });
+});
+
 btnRemix.addEventListener('click', () => {
   if (!currentTrack) return;
   remixSalt += 137;
@@ -551,11 +583,27 @@ ratioSegmented.addEventListener('click', (e) => {
   stageFrame.classList.add(
     ratio === '16:9' ? 'ratio-16-9' : ratio === '1:1' ? 'ratio-1-1' : 'ratio-9-16',
   );
+  engine.resetFeedback();
 });
 
 sliderDensity.addEventListener('input', () => {
   visualConfig.densityCols = Number(sliderDensity.value);
   valDensity.textContent = `${visualConfig.densityCols} cols`;
+});
+
+sliderContrast.addEventListener('input', () => {
+  visualConfig.contrast = Number(sliderContrast.value);
+  valContrast.textContent = `${visualConfig.contrast.toFixed(2)}×`;
+});
+
+sliderEdge.addEventListener('input', () => {
+  visualConfig.edgeDetail = Number(sliderEdge.value);
+  valEdge.textContent = `${Math.round(visualConfig.edgeDetail * 100)}%`;
+});
+
+sliderTrails.addEventListener('input', () => {
+  visualConfig.trails = Number(sliderTrails.value);
+  valTrails.textContent = `${Math.round(visualConfig.trails * 100)}%`;
 });
 
 sliderReactivity.addEventListener('input', () => {
@@ -571,6 +619,11 @@ sliderSpeed.addEventListener('input', () => {
 sliderGlow.addEventListener('input', () => {
   visualConfig.glow = Number(sliderGlow.value);
   valGlow.textContent = `${Math.round(visualConfig.glow * 100)}%`;
+});
+
+sliderGrain.addEventListener('input', () => {
+  visualConfig.grain = Number(sliderGrain.value);
+  valGrain.textContent = `${Math.round(visualConfig.grain * 100)}%`;
 });
 
 toggleScanlines.addEventListener('change', () => {
@@ -592,7 +645,7 @@ function openExportModal(): void {
   exportProgressFill.style.width = '0%';
   btnStartExport.disabled = false;
   encoderNote.textContent = isWebCodecsAvailable()
-    ? 'WebCodecs detected: MP4 exports offline faster than real-time with H.264 + audio.'
+    ? 'WebCodecs detected: MP4 exports offline faster than real-time with high-bitrate H.264 + audio.'
     : 'WebCodecs unavailable: will fall back automatically to WebM live capture.';
   exportModal.hidden = false;
 }

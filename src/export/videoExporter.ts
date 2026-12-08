@@ -1,12 +1,12 @@
 import { ArrayBufferTarget, Muxer } from 'mp4-muxer';
 import type { AnalyzedTrack } from '../audio/types.ts';
+import { WebGLAsciiEngine } from '../engine/webglPipeline.ts';
 import {
   VideoFrameCompositor,
   type AspectRatioId,
   type SceneCue,
   type StudioVisualConfig,
 } from '../visuals/choreographer.ts';
-import { AsciiCanvasRenderer } from '../visuals/renderer.ts';
 
 export type ExportResolution = '720p' | '1080p';
 export type ExportFormat = 'mp4' | 'webm';
@@ -49,7 +49,6 @@ export function getExportDimensions(
     height = longSide;
   }
 
-  // Strictly enforce even dimensions for H.264 / YUV420 encoders
   return {
     width: width & ~1,
     height: height & ~1,
@@ -86,9 +85,8 @@ async function probeH264Config(
       const res = await VideoEncoder.isConfigSupported(config);
       if (res.supported) return res.config ?? config;
     } catch {
-      // Try next codec
+      // Try next
     }
-    // Retry with software/no preference
     const fallbackConfig: VideoEncoderConfig = {
       codec,
       width,
@@ -100,7 +98,7 @@ async function probeH264Config(
       const res = await VideoEncoder.isConfigSupported(fallbackConfig);
       if (res.supported) return res.config ?? fallbackConfig;
     } catch {
-      // Try next codec
+      // Try next
     }
   }
   return null;
@@ -158,7 +156,8 @@ async function exportMp4Offline(
     exportOpts.resolution,
   );
   const fps = exportOpts.fps;
-  const bitrate = exportOpts.resolution === '1080p' ? 8_000_000 : 4_800_000;
+  // Higher bitrate preserves crisp ASCII glyph edges under Reels / YouTube compression
+  const bitrate = exportOpts.resolution === '1080p' ? 12_000_000 : 7_000_000;
 
   onProgress({
     phase: 'preparing',
@@ -223,8 +222,9 @@ async function exportMp4Offline(
   videoEncoder.configure(videoConfig);
   audioEncoder.configure(audioProbe.config);
 
+  const engine = new WebGLAsciiEngine();
+
   try {
-    // 1. Encode full audio buffer in 4096-sample chunks
     const chunkFrames = 4096;
     const totalAudioFrames = audioBuffer.length;
     const totalAudioChunks = Math.ceil(totalAudioFrames / chunkFrames);
@@ -277,13 +277,12 @@ async function exportMp4Offline(
 
     await audioEncoder.flush();
 
-    // 2. Render & encode deterministic video frames
     const canvas = document.createElement('canvas');
     canvas.width = width;
     canvas.height = height;
     const ctx = canvas.getContext('2d', { alpha: false })!;
-    const renderer = new AsciiCanvasRenderer();
     const compositor = new VideoFrameCompositor();
+    engine.resetFeedback();
 
     const frameDurationUs = Math.round(1_000_000 / fps);
     const keyFrameInterval = fps * 2;
@@ -308,7 +307,7 @@ async function exportMp4Offline(
         cues,
         time: t,
         config: visualConfig,
-        renderer,
+        engine,
       });
 
       const timestampUs = Math.round(t * 1_000_000);
@@ -336,7 +335,7 @@ async function exportMp4Offline(
           currentFrame: f + 1,
           totalFrames,
           etaSeconds: remaining,
-          message: `Rendering ASCII frame ${f + 1} / ${totalFrames}`,
+          message: `Rendering WebGL2 ASCII frame ${f + 1} / ${totalFrames}`,
         });
         await yieldToMain();
       }
@@ -361,6 +360,7 @@ async function exportMp4Offline(
       format: 'mp4',
     };
   } finally {
+    engine.dispose();
     try {
       if (videoEncoder.state !== 'closed') videoEncoder.close();
     } catch {
@@ -393,10 +393,9 @@ async function exportWebmLive(
   canvas.width = width;
   canvas.height = height;
   const ctx = canvas.getContext('2d', { alpha: false })!;
-  const renderer = new AsciiCanvasRenderer();
+  const engine = new WebGLAsciiEngine();
   const compositor = new VideoFrameCompositor();
 
-  // Render initial frame so stream has valid pixels immediately
   compositor.renderFrame({
     targetCtx: ctx,
     width,
@@ -405,7 +404,7 @@ async function exportWebmLive(
     cues,
     time: 0,
     config: visualConfig,
-    renderer,
+    engine,
   });
 
   const AudioCtx =
@@ -435,7 +434,7 @@ async function exportWebmLive(
 
   const recorder = new MediaRecorder(combinedStream, {
     mimeType,
-    videoBitsPerSecond: exportOpts.resolution === '1080p' ? 8_000_000 : 4_500_000,
+    videoBitsPerSecond: exportOpts.resolution === '1080p' ? 12_000_000 : 7_000_000,
   });
 
   const chunks: BlobPart[] = [];
@@ -449,6 +448,7 @@ async function exportWebmLive(
 
     const cleanup = () => {
       cancelAnimationFrame(rafId);
+      engine.dispose();
       try {
         source.stop();
       } catch {
@@ -515,7 +515,7 @@ async function exportWebmLive(
         cues,
         time: clamped,
         config: visualConfig,
-        renderer,
+        engine,
       });
 
       const currentFrame = Math.min(totalFrames, Math.round(clamped * fps));
@@ -549,7 +549,6 @@ export async function exportAsciiVideo(
 ): Promise<ExportResult> {
   if (exportOpts.format === 'mp4') {
     if (!isWebCodecsAvailable()) {
-      // Automatically fall back to WebM if WebCodecs is unavailable
       return exportWebmLive(
         track,
         cues,
@@ -572,7 +571,6 @@ export async function exportAsciiVideo(
       if (err instanceof DOMException && err.name === 'AbortError') {
         throw err;
       }
-      // Graceful fallback to WebM capture if codec config wasn't supported
       onProgress({
         phase: 'preparing',
         progress: 0.02,

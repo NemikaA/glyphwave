@@ -6,6 +6,12 @@ export type SectionType =
   | 'breakdown'
   | 'outro';
 
+export type MoodProfile =
+  | 'atmospheric'
+  | 'groove'
+  | 'cinematic'
+  | 'energetic';
+
 export interface AudioFrame {
   time: number;
   rms: number;
@@ -17,6 +23,10 @@ export interface AudioFrame {
   mid: number;
   highMid: number;
   treble: number;
+  vocal: number;
+  harmonic: number;
+  percussive: number;
+  harmonicShift: number;
   flux: number;
   centroid: number;
   flatness: number;
@@ -31,6 +41,7 @@ export interface AudioFrame {
   barIndex: number;
   sectionType: SectionType;
   spectrum32: Float32Array;
+  chroma12: Float32Array;
 }
 
 export interface AudioSection {
@@ -45,6 +56,7 @@ export interface AnalyzedTrack {
   duration: number;
   sampleRate: number;
   bpm: number;
+  mood: MoodProfile;
   seed: number;
   fps: number;
   frames: AudioFrame[];

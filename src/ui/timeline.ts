@@ -1,6 +1,6 @@
 import type { AnalyzedTrack } from '../audio/types.ts';
+import { CINEMA_SCENES, CINEMA_SCENE_LIST } from '../engine/shaders/scenes.ts';
 import type { SceneCue } from '../visuals/choreographer.ts';
-import { SCENES, SCENE_LIST } from '../visuals/scenes/index.ts';
 import { THEMES, type ThemeId } from '../visuals/themes.ts';
 
 export function formatTimecode(seconds: number): string {
@@ -58,12 +58,11 @@ export function drawWaveformTimeline(
     const amp = Math.max(0.04, peaks[i]) * (h * 0.44);
     const played = x <= playX;
     ctx.fillStyle = played
-      ? `rgba(${ar}, ${ag}, ${ab}, 0.9)`
+      ? `rgba(${ar}, ${ag}, ${ab}, 0.92)`
       : 'rgba(139, 152, 184, 0.34)';
     ctx.fillRect(x, midY - amp, Math.max(1, barW - 0.6), amp * 2);
   }
 
-  // Playhead line
   ctx.fillStyle = '#ffffff';
   ctx.fillRect(Math.max(0, playX - 1), 0, 2, h);
 }
@@ -96,7 +95,7 @@ export function renderStoryboardBlocks(
 
     const sceneSpan = document.createElement('span');
     sceneSpan.className = 'cue-scene';
-    sceneSpan.textContent = SCENES[cue.sceneId]?.name ?? cue.sceneId;
+    sceneSpan.textContent = CINEMA_SCENES[cue.sceneId]?.name ?? cue.sceneId;
 
     info.append(secSpan, sceneSpan);
 
@@ -104,7 +103,7 @@ export function renderStoryboardBlocks(
     swapBtn.type = 'button';
     swapBtn.className = 'cue-swap';
     swapBtn.textContent = '↻';
-    swapBtn.title = `Swap scene (${SCENE_LIST.length} available)`;
+    swapBtn.title = `Swap scene (${CINEMA_SCENE_LIST.length} available)`;
     swapBtn.addEventListener('click', (e) => {
       e.stopPropagation();
       onCycleCueScene(cue.id);

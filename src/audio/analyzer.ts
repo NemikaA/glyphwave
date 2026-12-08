@@ -3,6 +3,7 @@ import type {
   AnalyzedTrack,
   AudioFrame,
   AudioSection,
+  MoodProfile,
   SectionType,
 } from './types.ts';
 
@@ -48,7 +49,6 @@ function estimateBpm(
     return 120;
   }
 
-  // Mean-center onset envelope
   let mean = 0;
   for (let i = 0; i < onsetEnv.length; i++) mean += onsetEnv[i];
   mean /= onsetEnv.length;
@@ -67,7 +67,6 @@ function estimateBpm(
   let bestScore = -1;
   let bestBpm = 120;
 
-  // Test integer BPM candidates from 65..175
   for (let bpm = minBpm; bpm <= maxBpm; bpm++) {
     const periodFrames = (60 * fps) / bpm;
     const lag1 = Math.round(periodFrames);
@@ -97,10 +96,10 @@ function estimateBpm(
     const r2 = c2 > 0 ? s2 / c2 : 0;
     const r4 = c4 > 0 ? s4 / c4 : 0;
 
-    // Slight prior favoring dance/pop/rock 95..140 BPM to prevent half/double-time drift
+    // Balanced prior across R&B/hip-hop (85-105), pop/house (110-135), rock/DnB
     const tempoPrior =
-      bpm >= 92 && bpm <= 148 ? 1.08 : bpm >= 78 && bpm <= 165 ? 1.0 : 0.9;
-    const score = (r1 * 0.5 + r2 * 0.35 + r4 * 0.15) * tempoPrior;
+      bpm >= 82 && bpm <= 145 ? 1.06 : bpm >= 72 && bpm <= 165 ? 1.0 : 0.92;
+    const score = (r1 * 0.52 + r2 * 0.33 + r4 * 0.15) * tempoPrior;
 
     if (score > bestScore) {
       bestScore = score;
@@ -109,6 +108,47 @@ function estimateBpm(
   }
 
   return bestBpm;
+}
+
+function classifyMood(
+  frames: AudioFrame[],
+  bpm: number,
+): MoodProfile {
+  if (frames.length === 0) return 'atmospheric';
+
+  let avgPerc = 0;
+  let avgHarmonic = 0;
+  let avgEnergy = 0;
+  for (let i = 0; i < frames.length; i++) {
+    avgPerc += frames[i].percussive;
+    avgHarmonic += frames[i].harmonic;
+    avgEnergy += frames[i].energySmooth;
+  }
+  const n = frames.length;
+  avgPerc /= n;
+  avgHarmonic /= n;
+  avgEnergy /= n;
+
+  let energyVar = 0;
+  for (let i = 0; i < frames.length; i++) {
+    const d = frames[i].energySmooth - avgEnergy;
+    energyVar += d * d;
+  }
+  energyVar = Math.sqrt(energyVar / n);
+
+  if (avgPerc < 0.17 && bpm < 105) {
+    return 'atmospheric';
+  }
+  if (energyVar > 0.21 && avgHarmonic > avgPerc * 0.9) {
+    return 'cinematic';
+  }
+  if (bpm >= 75 && bpm <= 115 && avgHarmonic >= 0.22) {
+    return 'groove';
+  }
+  if (bpm > 115 || avgPerc >= 0.26) {
+    return 'energetic';
+  }
+  return 'groove';
 }
 
 function detectSections(
@@ -125,7 +165,6 @@ function detectSections(
   const barDur = Math.max(1.0, (60 / bpm) * 4);
   const fps = ANALYSIS_FPS;
 
-  // Compute global percentiles for relative section classification
   const energies = new Float32Array(frames.length);
   for (let i = 0; i < frames.length; i++) {
     energies[i] = frames[i].energySmooth;
@@ -135,7 +174,6 @@ function detectSections(
   const p30 = sorted[Math.floor(sorted.length * 0.3)] ?? 0.25;
   const p65 = sorted[Math.floor(sorted.length * 0.65)] ?? 0.6;
 
-  // Divide track into ~2-bar or 4-bar blocks (minimum ~3s per segment)
   let blockDur = barDur * 4;
   if (duration < 16) blockDur = Math.max(2.0, duration / 3);
   else if (duration < 36) blockDur = barDur * 2;
@@ -200,29 +238,19 @@ function detectSections(
       type = 'buildup';
     } else if (blk.avgEnergy >= p65) {
       type = 'drop';
-    } else if (
-      blk.avgEnergy <= p30 &&
-      prev &&
-      prev.avgEnergy >= p65 * 0.85
-    ) {
-      type = 'breakdown';
     } else if (blk.avgEnergy <= p30) {
       type = 'breakdown';
     } else {
       type = 'verse';
     }
 
-    // Merge consecutive identical section types if resulting section stays reasonable (< 16s)
     const last = sections[sections.length - 1];
-    if (
-      last &&
-      last.type === type &&
-      blk.endTime - last.startTime <= 16
-    ) {
+    if (last && last.type === type && blk.endTime - last.startTime <= 16) {
       const totalDur = blk.endTime - last.startTime;
       const oldDur = last.endTime - last.startTime;
       const newDur = blk.endTime - blk.startTime;
-      last.avgEnergy = (last.avgEnergy * oldDur + blk.avgEnergy * newDur) / Math.max(EPS, totalDur);
+      last.avgEnergy =
+        (last.avgEnergy * oldDur + blk.avgEnergy * newDur) / Math.max(EPS, totalDur);
       last.endTime = blk.endTime;
     } else {
       sections.push({
@@ -262,9 +290,9 @@ function computeWaveformPeaks(mono: Float32Array, bins = 400): Float32Array {
 }
 
 /**
- * Analyzes an AudioBuffer purely with TypeScript DSP (STFT, band energy,
- * spectral flux/centroid/flatness, onset/kick/snare detection, BPM estimation,
- * and structural section segmentation) at 60 frames per second.
+ * Analyzes any AudioBuffer (pop, R&B, hip-hop, rock, acoustic, electronic)
+ * using 60fps STFT, 12-bin harmonic chroma, vocal presence, percussive flux,
+ * BPM estimation, mood classification, and structural section segmentation.
  */
 export function analyzeAudioBuffer(
   audioBuffer: AudioBuffer,
@@ -288,7 +316,21 @@ export function analyzeAudioBuffer(
   const bHighMid1 = hzToBin(6000);
   const bTreble1 = hzToBin(16000);
 
-  // Precompute 32 log-spaced bin boundaries from 30Hz to 16kHz
+  const bVocal0 = hzToBin(300);
+  const bVocal1 = hzToBin(3400);
+  const bChroma0 = hzToBin(80);
+  const bChroma1 = hzToBin(4000);
+
+  const binToPitchClass = new Int8Array(FFT_HALF);
+  binToPitchClass.fill(-1);
+  for (let b = bChroma0; b <= bChroma1; b++) {
+    const hz = b * binHz;
+    if (hz > 0) {
+      const midi = Math.round(69 + 12 * Math.log2(hz / 440));
+      binToPitchClass[b] = ((midi % 12) + 12) % 12;
+    }
+  }
+
   const logBins = new Uint16Array(33);
   const minLog = Math.log(30);
   const maxLog = Math.log(Math.min(16000, sampleRate * 0.48));
@@ -303,6 +345,7 @@ export function analyzeAudioBuffer(
   const windowInput = new Float32Array(FFT_SIZE);
   const mag = new Float32Array(FFT_HALF);
   const prevMag = new Float32Array(FFT_HALF);
+  const prevChroma = new Float32Array(12);
 
   const rawRms = new Float32Array(numFrames);
   const rawSub = new Float32Array(numFrames);
@@ -311,12 +354,15 @@ export function analyzeAudioBuffer(
   const rawMid = new Float32Array(numFrames);
   const rawHighMid = new Float32Array(numFrames);
   const rawTreble = new Float32Array(numFrames);
+  const rawVocal = new Float32Array(numFrames);
   const rawFlux = new Float32Array(numFrames);
   const rawKickFlux = new Float32Array(numFrames);
   const rawSnareFlux = new Float32Array(numFrames);
+  const rawChordFlux = new Float32Array(numFrames);
   const rawCentroid = new Float32Array(numFrames);
   const rawFlatness = new Float32Array(numFrames);
   const rawSpectra: Float32Array[] = new Array(numFrames);
+  const rawChromas: Float32Array[] = new Array(numFrames);
 
   for (let f = 0; f < numFrames; f++) {
     const center = f * hopSize;
@@ -345,6 +391,7 @@ export function analyzeAudioBuffer(
     rawMid[f] = bandEnergy(bLowMid1, bMid1);
     rawHighMid[f] = bandEnergy(bMid1, bHighMid1);
     rawTreble[f] = bandEnergy(bHighMid1, bTreble1);
+    const vocalBand = bandEnergy(bVocal0, bVocal1);
 
     let flux = 0;
     let kickFlux = 0;
@@ -369,13 +416,38 @@ export function analyzeAudioBuffer(
       prevMag[b] = m;
     }
 
+    const geomMean = Math.exp(logSum / Math.max(1, flatCount));
+    const arithMean = magSum / Math.max(1, flatCount);
+    const flatness = arithMean > EPS ? clamp01(geomMean / arithMean) : 0;
+
     rawFlux[f] = flux;
     rawKickFlux[f] = kickFlux;
     rawSnareFlux[f] = snareFlux;
     rawCentroid[f] = magSum > EPS ? weightedSum / magSum : 0;
-    const geomMean = Math.exp(logSum / Math.max(1, flatCount));
-    const arithMean = magSum / Math.max(1, flatCount);
-    rawFlatness[f] = arithMean > EPS ? clamp01(geomMean / arithMean) : 0;
+    rawFlatness[f] = flatness;
+    rawVocal[f] = vocalBand * Math.max(0.25, 1 - flatness * 0.72);
+
+    const chroma = new Float32Array(12);
+    for (let b = bChroma0; b <= bChroma1; b++) {
+      const pc = binToPitchClass[b];
+      if (pc >= 0) {
+        chroma[pc] += mag[b] * mag[b];
+      }
+    }
+    let chromaMax = EPS;
+    for (let c = 0; c < 12; c++) {
+      chroma[c] = Math.sqrt(chroma[c]);
+      if (chroma[c] > chromaMax) chromaMax = chroma[c];
+    }
+    let chordDiff = 0;
+    for (let c = 0; c < 12; c++) {
+      chroma[c] /= chromaMax;
+      const d = chroma[c] - prevChroma[c];
+      if (d > 0) chordDiff += d;
+      prevChroma[c] = chroma[c];
+    }
+    rawChordFlux[f] = chordDiff;
+    rawChromas[f] = chroma;
 
     const spec32 = new Float32Array(32);
     for (let k = 0; k < 32; k++) {
@@ -385,13 +457,11 @@ export function analyzeAudioBuffer(
       for (let bin = a; bin <= b; bin++) {
         if (mag[bin] > peak) peak = mag[bin];
       }
-      // Log compression for balanced visual spectrum
       spec32[k] = Math.log1p(peak * 40);
     }
     rawSpectra[f] = spec32;
   }
 
-  // Adaptive 95th-percentile normalization
   const pRms = percentile95(rawRms);
   const pSub = percentile95(rawSub);
   const pBass = percentile95(rawBass);
@@ -399,11 +469,12 @@ export function analyzeAudioBuffer(
   const pMid = percentile95(rawMid);
   const pHighMid = percentile95(rawHighMid);
   const pTreble = percentile95(rawTreble);
+  const pVocal = percentile95(rawVocal);
   const pFlux = percentile95(rawFlux);
   const pKick = percentile95(rawKickFlux);
   const pSnare = percentile95(rawSnareFlux);
+  const pChord = percentile95(rawChordFlux);
 
-  // Also normalize spectrum32 against its 95th percentile peak
   const specAll = new Float32Array(numFrames);
   for (let f = 0; f < numFrames; f++) {
     let m = 0;
@@ -415,7 +486,6 @@ export function analyzeAudioBuffer(
   }
   const pSpec = percentile95(specAll);
 
-  // Estimate BPM from normalized spectral flux envelope
   const normFlux = new Float32Array(numFrames);
   for (let f = 0; f < numFrames; f++) {
     normFlux[f] = clamp01(rawFlux[f] / pFlux);
@@ -423,14 +493,16 @@ export function analyzeAudioBuffer(
   const bpm = estimateBpm(normFlux, ANALYSIS_FPS, duration);
   const beatDur = 60 / bpm;
 
-  // Build frames with adaptive onset/kick/snare detection & smoothing
   const frames: AudioFrame[] = new Array(numFrames);
-  const winHalf = 10; // ~167ms local threshold window
-  const cooldownFrames = 10; // ~167ms refractory period
+  const winHalf = 10;
+  const cooldownFrames = 10;
   let lastOnsetFrame = -100;
   let lastKickFrame = -100;
   let lastSnareFrame = -100;
   let smoothEnergy = 0;
+  let smoothHarmonic = 0;
+  let smoothPercussive = 0;
+  let harmonicShiftAcc = 0;
   let onsetDecay = 0;
   let kickDecay = 0;
   let snareDecay = 0;
@@ -446,16 +518,31 @@ export function analyzeAudioBuffer(
     const mid = clamp01(rawMid[f] / pMid);
     const highMid = clamp01(rawHighMid[f] / pHighMid);
     const treble = clamp01(rawTreble[f] / pTreble);
+    const vocal = clamp01(rawVocal[f] / pVocal);
 
     const energy = clamp01(
-      rms * 0.45 + bass * 0.25 + mid * 0.2 + treble * 0.1,
+      rms * 0.4 + bass * 0.22 + vocal * 0.24 + treble * 0.14,
     );
     smoothEnergy =
       energy > smoothEnergy
         ? smoothEnergy * 0.65 + energy * 0.35
         : smoothEnergy * 0.92 + energy * 0.08;
 
-    // Local mean for adaptive thresholding
+    const tonalLevel = clamp01((vocal * 0.6 + lowMid * 0.4) * (1 - rawFlatness[f] * 0.5));
+    smoothHarmonic =
+      tonalLevel > smoothHarmonic
+        ? smoothHarmonic * 0.78 + tonalLevel * 0.22
+        : smoothHarmonic * 0.95 + tonalLevel * 0.05;
+
+    const rawP = clamp01(rawFlux[f] / pFlux);
+    smoothPercussive =
+      rawP > smoothPercussive
+        ? smoothPercussive * 0.35 + rawP * 0.65
+        : smoothPercussive * 0.8 + rawP * 0.2;
+
+    const chordChange = clamp01(rawChordFlux[f] / pChord);
+    harmonicShiftAcc += 0.008 + chordChange * 0.045;
+
     const w0 = Math.max(0, f - winHalf);
     const w1 = Math.min(numFrames - 1, f + winHalf);
     let mFlux = 0;
@@ -476,31 +563,31 @@ export function analyzeAudioBuffer(
     const cSnare = rawSnareFlux[f] / pSnare;
 
     const isOnset =
-      cFlux > mFlux * 1.48 + 0.12 &&
+      cFlux > mFlux * 1.44 + 0.11 &&
       f - lastOnsetFrame >= cooldownFrames &&
       energy > 0.05;
     if (isOnset) {
       lastOnsetFrame = f;
       onsetDecay = 1;
     } else {
-      onsetDecay *= 0.84;
+      onsetDecay *= 0.85;
     }
 
     const isKick =
-      cKick > mKick * 1.5 + 0.14 &&
+      cKick > mKick * 1.48 + 0.13 &&
       f - lastKickFrame >= cooldownFrames &&
-      subBass + bass > 0.22;
+      subBass + bass > 0.2;
     if (isKick) {
       lastKickFrame = f;
       kickDecay = 1;
     } else {
-      kickDecay *= 0.82;
+      kickDecay *= 0.83;
     }
 
     const isSnare =
-      cSnare > mSnare * 1.52 + 0.14 &&
+      cSnare > mSnare * 1.5 + 0.13 &&
       f - lastSnareFrame >= cooldownFrames &&
-      highMid + treble > 0.18;
+      highMid + treble > 0.16;
     if (isSnare) {
       lastSnareFrame = f;
       snareDecay = 1;
@@ -533,6 +620,10 @@ export function analyzeAudioBuffer(
       mid,
       highMid,
       treble,
+      vocal,
+      harmonic: clamp01(smoothHarmonic),
+      percussive: clamp01(smoothPercussive),
+      harmonicShift: harmonicShiftAcc,
       flux: clamp01(cFlux),
       centroid: clamp01(rawCentroid[f] / Math.max(1000, sampleRate * 0.35)),
       flatness: rawFlatness[f],
@@ -547,12 +638,13 @@ export function analyzeAudioBuffer(
       barIndex,
       sectionType: 'verse',
       spectrum32: spec,
+      chroma12: rawChromas[f],
     };
   }
 
+  const mood = classifyMood(frames, bpm);
   const sections = detectSections(frames, duration, bpm);
 
-  // Back-annotate sectionType onto each AudioFrame
   let secIdx = 0;
   for (let f = 0; f < numFrames; f++) {
     const t = frames[f].time;
@@ -569,6 +661,7 @@ export function analyzeAudioBuffer(
     duration,
     sampleRate,
     bpm,
+    mood,
     seed: (seedHash >>> 0) || 1337,
     fps: ANALYSIS_FPS,
     frames,
@@ -580,7 +673,7 @@ export function analyzeAudioBuffer(
 
 /**
  * Samples an AnalyzedTrack deterministically at any timestamp `time` (seconds),
- * linearly interpolating scalar features & spectrum32 between adjacent 60fps frames.
+ * linearly interpolating scalar features, spectrum32, and chroma12 between frames.
  */
 export function sampleTrackAt(track: AnalyzedTrack, time: number): AudioFrame {
   const frames = track.frames;
@@ -596,6 +689,10 @@ export function sampleTrackAt(track: AnalyzedTrack, time: number): AudioFrame {
       mid: 0,
       highMid: 0,
       treble: 0,
+      vocal: 0,
+      harmonic: 0,
+      percussive: 0,
+      harmonicShift: 0,
       flux: 0,
       centroid: 0,
       flatness: 0,
@@ -610,6 +707,7 @@ export function sampleTrackAt(track: AnalyzedTrack, time: number): AudioFrame {
       barIndex: 0,
       sectionType: 'intro',
       spectrum32: new Float32Array(32),
+      chroma12: new Float32Array(12),
     };
   }
 
@@ -632,6 +730,11 @@ export function sampleTrackAt(track: AnalyzedTrack, time: number): AudioFrame {
     specOut[k] = lerp(a.spectrum32[k], b.spectrum32[k]);
   }
 
+  const chromaOut = new Float32Array(12);
+  for (let k = 0; k < 12; k++) {
+    chromaOut[k] = lerp(a.chroma12[k], b.chroma12[k]);
+  }
+
   const beatDur = 60 / track.bpm;
   const totalBeats = clampedTime / beatDur;
   const beatIndex = Math.floor(totalBeats);
@@ -647,6 +750,10 @@ export function sampleTrackAt(track: AnalyzedTrack, time: number): AudioFrame {
     mid: lerp(a.mid, b.mid),
     highMid: lerp(a.highMid, b.highMid),
     treble: lerp(a.treble, b.treble),
+    vocal: lerp(a.vocal, b.vocal),
+    harmonic: lerp(a.harmonic, b.harmonic),
+    percussive: lerp(a.percussive, b.percussive),
+    harmonicShift: lerp(a.harmonicShift, b.harmonicShift),
     flux: lerp(a.flux, b.flux),
     centroid: lerp(a.centroid, b.centroid),
     flatness: lerp(a.flatness, b.flatness),
@@ -661,5 +768,6 @@ export function sampleTrackAt(track: AnalyzedTrack, time: number): AudioFrame {
     barIndex: Math.floor(beatIndex / 4),
     sectionType: alpha < 0.5 ? a.sectionType : b.sectionType,
     spectrum32: specOut,
+    chroma12: chromaOut,
   };
 }
