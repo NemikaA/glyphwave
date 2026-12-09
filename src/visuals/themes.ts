@@ -1,4 +1,5 @@
 export type ThemeId =
+  | 'true-color'
   | 'editorial-noir'
   | 'risograph-paper'
   | 'liquid-chrome'
@@ -9,6 +10,7 @@ export type ThemeId =
   | 'cyber-neon';
 
 export type CharsetId =
+  | 'filigree'
   | 'editorial'
   | 'halftone'
   | 'architectural'
@@ -42,6 +44,11 @@ export interface CharsetDef {
 }
 
 export const CHARSETS: Record<CharsetId, CharsetDef> = {
+  filigree: {
+    id: 'filigree',
+    name: 'Filigree Micro',
+    ramp: ' .·,:;+*?%S#@',
+  },
   editorial: {
     id: 'editorial',
     name: 'Editorial Shape',
@@ -70,6 +77,25 @@ export const CHARSETS: Record<CharsetId, CharsetDef> = {
 };
 
 export const THEMES: Record<ThemeId, VisualTheme> = {
+  'true-color': {
+    id: 'true-color',
+    name: 'True-Color Filigree',
+    isLightMode: false,
+    bgHex: '#000000',
+    bgRgb: [0, 0, 0],
+    swatchColors: ['#000000', '#ff3b7f', '#52e5ff'],
+    paletteStops: [
+      { pos: 0.0, rgb: [24, 18, 36] },
+      { pos: 0.35, rgb: [235, 68, 124] },
+      { pos: 0.7, rgb: [255, 196, 92] },
+      { pos: 1.0, rgb: [120, 238, 255] },
+    ],
+    edgeAccentRgb: [255, 244, 232],
+    accentRgb: [255, 128, 178],
+    defaultScanlines: false,
+    defaultGlow: 0.42,
+    defaultContrast: 1.45,
+  },
   'editorial-noir': {
     id: 'editorial-noir',
     name: 'Editorial Noir',

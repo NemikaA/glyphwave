@@ -132,9 +132,14 @@ in vec2 vUv;
 out vec4 fragColor;
 
 uniform sampler2D uTex;
+uniform int uPassThroughRgb;
 
 void main() {
   vec3 rgb = texture(uTex, vUv).rgb;
+  if (uPassThroughRgb == 1) {
+    fragColor = vec4(clamp(rgb, 0.0, 1.0), 1.0);
+    return;
+  }
   float lum = dot(rgb, vec3(0.299, 0.587, 0.114));
   float colPos = clamp(lum * 0.78 + max(0.0, rgb.r - rgb.b) * 0.45, 0.0, 1.0);
   float edgeHint = smoothstep(0.55, 0.96, lum);
@@ -155,6 +160,7 @@ uniform int uTransType;
 uniform float uTrails;
 uniform float uEnergy;
 uniform float uKick;
+uniform int uIsTrueColorSrc;
 
 float hash12(vec2 p) {
   vec3 p3 = fract(vec3(p.xyx) * 0.1031);
@@ -186,6 +192,12 @@ void main() {
   vec4 prev = texture(uPrevFb, clamp(fbUv, 0.0, 1.0));
 
   float decay = clamp(uTrails, 0.0, 0.85);
+  if (uIsTrueColorSrc == 1) {
+    vec3 mergedRgb = max(cur.rgb, prev.rgb * decay);
+    fragColor = vec4(mergedRgb, 1.0);
+    return;
+  }
+
   float mergedLum = max(cur.r, prev.r * decay);
   float mergedCol = cur.r >= prev.r * decay ? cur.g : mix(prev.g, cur.g, 0.35);
   float mergedEdge = max(cur.b, prev.b * decay * 0.5);
@@ -224,6 +236,7 @@ uniform float uDualTone;    // 0..1 FG/BG cell color fitting strength
 uniform float uContrast;
 uniform float uEdgeDetail;
 uniform int uIsLightMode;
+uniform int uUseTrueColor;
 uniform vec3 uBgColor;
 uniform vec3 uEdgeAccent;
 uniform float uGlitch;
@@ -251,7 +264,13 @@ float bayer8(vec2 p) {
 }
 
 float sampleLumAt(vec2 uv) {
-  return texture(uSceneTex, clamp(uv, 0.0, 1.0)).r;
+  vec3 c = texture(uSceneTex, clamp(uv, 0.0, 1.0)).rgb;
+  if (uUseTrueColor == 1) {
+    float luma = dot(c, vec3(0.299, 0.587, 0.114));
+    float maxCh = max(c.r, max(c.g, c.b));
+    return mix(luma, maxCh, 0.45);
+  }
+  return c.r;
 }
 
 // Computes multi-channel gradient (Luma + G-Buffer Depth + G-Buffer View Normals)
@@ -328,9 +347,15 @@ void main() {
   vec2 cellCenterUv = cellUvBase + cellUvSize * 0.5;
 
   vec4 centerSample = texture(uSceneTex, clamp(cellCenterUv, 0.0, 1.0));
-  float centerLum = centerSample.r;
-  float colorPos = centerSample.g;
-  float sceneEdgeHint = centerSample.b;
+  float centerLum = uUseTrueColor == 1
+    ? mix(dot(centerSample.rgb, vec3(0.299, 0.587, 0.114)), max(centerSample.r, max(centerSample.g, centerSample.b)), 0.45)
+    : centerSample.r;
+  float colorPos = uUseTrueColor == 1
+    ? clamp(centerLum * 0.78 + max(0.0, centerSample.r - centerSample.b) * 0.45, 0.0, 1.0)
+    : centerSample.g;
+  float sceneEdgeHint = uUseTrueColor == 1
+    ? smoothstep(0.55, 0.96, centerLum)
+    : centerSample.b;
 
   // Determine Foreground Hero vs Background layer from G-Buffer depth
   bool isHero = false;
@@ -494,26 +519,54 @@ void main() {
     }
   }
 
-  // 3. Dual-Tone FG/BG Cell Color Fitting (Amir-Abushanab/ascii-fx)
+  // 3. Dual-Tone FG/BG Cell Color Fitting (Amir-Abushanab/ascii-fx) or True-Color Preservation
   float highLum = max(max(v0, v1), max(v2, max(v3, max(v4, v5))));
   float lowLum = min(min(v0, v1), min(min(v2, v3), min(v4, v5)));
 
-  float fgLutU = clamp(colorPos * 0.65 + max(avgC, highLum) * 0.35, 0.0, 1.0);
-  vec3 fgRgb = texture(uLutTex, vec2(fgLutU, 0.5)).rgb;
-  if (useEdgeGlyph) {
-    fgRgb = mix(fgRgb, uEdgeAccent, isHero ? 0.85 : 0.65);
-  }
+  vec3 fgRgb;
+  vec3 bgRgb;
+  float inkStrength;
 
-  vec3 localBgTone = texture(uLutTex, vec2(clamp(lowLum * 0.7, 0.0, 1.0), 0.5)).rgb;
-  float bgMixAmt = uDualTone * clamp(lowLum * 0.55, 0.0, 0.48) * (uIsLightMode == 1 ? 0.25 : 0.65);
-  vec3 bgRgb = mix(uBgColor, localBgTone, bgMixAmt);
+  if (uUseTrueColor == 1) {
+    vec3 cTap0 = centerSample.rgb;
+    vec3 cTap1 = texture(uSceneTex, clamp(cellUvBase + cellUvSize * s0, 0.0, 1.0)).rgb;
+    vec3 cTap2 = texture(uSceneTex, clamp(cellUvBase + cellUvSize * s1, 0.0, 1.0)).rgb;
+    vec3 cTap3 = texture(uSceneTex, clamp(cellUvBase + cellUvSize * s4, 0.0, 1.0)).rgb;
+    vec3 cTap4 = texture(uSceneTex, clamp(cellUvBase + cellUvSize * s5, 0.0, 1.0)).rgb;
+    float w0 = max(cTap0.r, max(cTap0.g, cTap0.b)) + 0.002;
+    float w1 = max(cTap1.r, max(cTap1.g, cTap1.b)) + 0.002;
+    float w2 = max(cTap2.r, max(cTap2.g, cTap2.b)) + 0.002;
+    float w3 = max(cTap3.r, max(cTap3.g, cTap3.b)) + 0.002;
+    float w4 = max(cTap4.r, max(cTap4.g, cTap4.b)) + 0.002;
+    vec3 peakRgb = (cTap0 * w0 + cTap1 * w1 + cTap2 * w2 + cTap3 * w3 + cTap4 * w4) / (w0 + w1 + w2 + w3 + w4);
+    float maxCh = max(peakRgb.r, max(peakRgb.g, peakRgb.b));
+    float peakMax = max(max(w0, w1), max(w2, max(w3, w4)));
+    vec3 vividRgb = maxCh > 0.008 ? peakRgb / maxCh : vec3(0.0);
+    float lumLift = clamp(pow(peakMax, 0.52) * 1.22, 0.0, 1.0);
+    fgRgb = mix(peakRgb * 1.25, vividRgb * lumLift, 0.82);
+    if (useEdgeGlyph) {
+      fgRgb = mix(fgRgb, vividRgb * max(0.75, lumLift), 0.35);
+    }
+    bgRgb = mix(uBgColor, peakRgb * 0.28, uDualTone * clamp(lowLum * 0.5, 0.0, 0.45));
+    inkStrength = clamp(0.76 + highLum * 0.28, 0.0, 1.0);
+  } else {
+    float fgLutU = clamp(colorPos * 0.65 + max(avgC, highLum) * 0.35, 0.0, 1.0);
+    fgRgb = texture(uLutTex, vec2(fgLutU, 0.5)).rgb;
+    if (useEdgeGlyph) {
+      fgRgb = mix(fgRgb, uEdgeAccent, isHero ? 0.85 : 0.65);
+    }
 
-  float inkStrength = uIsLightMode == 1
-    ? clamp(0.45 + avgRaw * 0.55 + (useEdgeGlyph ? 0.38 : 0.0), 0.0, 1.0)
-    : clamp((isHero ? 0.48 : 0.28) + avgRaw * 0.72 + (useEdgeGlyph ? 0.42 : 0.0), 0.0, 1.0);
+    vec3 localBgTone = texture(uLutTex, vec2(clamp(lowLum * 0.7, 0.0, 1.0), 0.5)).rgb;
+    float bgMixAmt = uDualTone * clamp(lowLum * 0.55, 0.0, 0.48) * (uIsLightMode == 1 ? 0.25 : 0.65);
+    bgRgb = mix(uBgColor, localBgTone, bgMixAmt);
 
-  if (uLayerStyle == 0 && uHasGBuffer == 1 && !isHero && !useEdgeGlyph) {
-    inkStrength *= 0.72; // Calmer background contrast in Anime Split mode
+    inkStrength = uIsLightMode == 1
+      ? clamp(0.45 + avgRaw * 0.55 + (useEdgeGlyph ? 0.38 : 0.0), 0.0, 1.0)
+      : clamp((isHero ? 0.48 : 0.28) + avgRaw * 0.72 + (useEdgeGlyph ? 0.42 : 0.0), 0.0, 1.0);
+
+    if (uLayerStyle == 0 && uHasGBuffer == 1 && !isHero && !useEdgeGlyph) {
+      inkStrength *= 0.72; // Calmer background contrast in Anime Split mode
+    }
   }
 
   float flagVal = (useEdgeGlyph ? 0.5 : 0.0) + (isHero ? 0.25 : 0.0);
@@ -550,7 +603,7 @@ void main() {
   int atlasRow = int(round(gInfo.g * 2.0));
 
   vec2 cellTopDown = vec2(cellLocal.x, 1.0 - cellLocal.y);
-  vec2 insetUv = clamp(cellTopDown, 0.02, 0.98);
+  vec2 insetUv = clamp(cellTopDown, 0.04, 0.96);
   vec2 atlasUv = vec2(
     (float(atlasCol) + insetUv.x) / MAX_RAMP_F,
     (float(atlasRow) + insetUv.y) * 0.5
@@ -639,7 +692,7 @@ void main() {
   }
 
   float dist = length((vUv - 0.5) * vec2(1.0, uResolution.y / max(1.0, uResolution.x)));
-  float vig = 1.0 - smoothstep(0.38, 0.92, dist) * (uIsLightMode == 1 ? 0.14 : 0.36);
+  float vig = 1.0 - smoothstep(0.42, 0.96, dist) * (uIsLightMode == 1 ? 0.14 : 0.16);
   col *= vig;
 
   fragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
@@ -745,6 +798,7 @@ export class WebGLAsciiEngine {
   private cachedTheme: ThemeId | null = null;
 
   private lastTimeRendered = -1;
+  private lastUseTrueColor = false;
   private disposed = false;
 
   constructor() {
@@ -905,6 +959,9 @@ export class WebGLAsciiEngine {
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, atlas.canvas);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.generateMipmap(gl.TEXTURE_2D);
 
     gl.bindTexture(gl.TEXTURE_2D, this.shapeTex);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
@@ -1027,6 +1084,7 @@ export class WebGLAsciiEngine {
     sourceCanvas: HTMLCanvasElement,
     uploadTex: WebGLTexture,
     target: FboTarget,
+    passThroughRgb: boolean,
   ): void {
     const gl = this.gl;
     gl.bindTexture(gl.TEXTURE_2D, uploadTex);
@@ -1041,6 +1099,7 @@ export class WebGLAsciiEngine {
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, uploadTex);
     gl.uniform1i(gl.getUniformLocation(this.storyImportProg, 'uTex'), 0);
+    gl.uniform1i(gl.getUniformLocation(this.storyImportProg, 'uPassThroughRgb'), passThroughRgb ? 1 : 0);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   }
 
@@ -1054,6 +1113,7 @@ export class WebGLAsciiEngine {
     time: number;
     frame: AudioFrame;
     hasGBuffer: boolean;
+    useTrueColor: boolean;
     isTransitioning: boolean;
     transitionProgress: number;
     transitionType: TransitionType;
@@ -1116,6 +1176,10 @@ export class WebGLAsciiEngine {
     );
     gl.uniform1f(gl.getUniformLocation(this.feedbackProg, 'uEnergy'), opts.frame.energySmooth);
     gl.uniform1f(gl.getUniformLocation(this.feedbackProg, 'uKick'), opts.frame.kickStrength);
+    gl.uniform1i(
+      gl.getUniformLocation(this.feedbackProg, 'uIsTrueColorSrc'),
+      opts.useTrueColor ? 1 : 0,
+    );
 
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     this.fbReadIdx = writeIdx;
@@ -1175,6 +1239,7 @@ export class WebGLAsciiEngine {
     gl.uniform1f(gl.getUniformLocation(this.cellSolverProg, 'uContrast'), opts.contrast);
     gl.uniform1f(gl.getUniformLocation(this.cellSolverProg, 'uEdgeDetail'), opts.edgeDetail);
     gl.uniform1i(gl.getUniformLocation(this.cellSolverProg, 'uIsLightMode'), theme.isLightMode ? 1 : 0);
+    gl.uniform1i(gl.getUniformLocation(this.cellSolverProg, 'uUseTrueColor'), opts.useTrueColor ? 1 : 0);
     gl.uniform3f(
       gl.getUniformLocation(this.cellSolverProg, 'uBgColor'),
       theme.bgRgb[0] / 255,
@@ -1341,6 +1406,7 @@ export class WebGLAsciiEngine {
       time: params.time,
       frame: params.frame,
       hasGBuffer: false,
+      useTrueColor: false,
       isTransitioning,
       transitionProgress: params.transitionProgress ?? 1,
       transitionType: params.transitionType ?? 'crossfade',
@@ -1370,11 +1436,16 @@ export class WebGLAsciiEngine {
       params.rows,
     );
 
-    if (this.lastTimeRendered >= 0 && Math.abs(params.time - this.lastTimeRendered) > 0.35) {
+    const useTrueColor = params.themeId === 'true-color';
+    if (
+      (this.lastTimeRendered >= 0 && Math.abs(params.time - this.lastTimeRendered) > 0.35) ||
+      useTrueColor !== this.lastUseTrueColor
+    ) {
       this.fbValid = false;
       this.cellStateValid = false;
     }
     this.lastTimeRendered = params.time;
+    this.lastUseTrueColor = useTrueColor;
 
     gl.bindVertexArray(this.vao);
 
@@ -1382,10 +1453,25 @@ export class WebGLAsciiEngine {
       Boolean(params.sourceCanvasB) && (params.transitionProgress ?? 1) < 0.999;
 
     if (isTransitioning && params.sourceCanvasB) {
-      this.importExternalCanvasPass(params.sourceCanvasA, this.storyTexA, this.fboSceneA!);
-      this.importExternalCanvasPass(params.sourceCanvasB, this.storyTexB, this.fboSceneB!);
+      this.importExternalCanvasPass(
+        params.sourceCanvasA,
+        this.storyTexA,
+        this.fboSceneA!,
+        useTrueColor,
+      );
+      this.importExternalCanvasPass(
+        params.sourceCanvasB,
+        this.storyTexB,
+        this.fboSceneB!,
+        useTrueColor,
+      );
     } else {
-      this.importExternalCanvasPass(params.sourceCanvasA, this.storyTexA, this.fboSceneA!);
+      this.importExternalCanvasPass(
+        params.sourceCanvasA,
+        this.storyTexA,
+        this.fboSceneA!,
+        useTrueColor,
+      );
     }
 
     const hasGBuffer = Boolean(params.gbufferCanvas);
@@ -1414,6 +1500,7 @@ export class WebGLAsciiEngine {
       time: params.time,
       frame: params.frame,
       hasGBuffer,
+      useTrueColor,
       isTransitioning,
       transitionProgress: params.transitionProgress ?? 1,
       transitionType: params.transitionType ?? 'crossfade',

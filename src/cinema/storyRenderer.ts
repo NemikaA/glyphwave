@@ -3,6 +3,7 @@ import type { AudioFrame } from '../audio/types.ts';
 import { ArticulatedFigure } from './character.ts';
 import type { LoadedCustomModel } from './customAssetLoader.ts';
 import { CinemaEnvironments } from './environments.ts';
+import { FiligreeArtworkStage, type FiligreeArtworkId } from './filigreeArtworks.ts';
 import type { StoryAct } from './types.ts';
 
 function easeInOut(t: number): number {
@@ -41,7 +42,7 @@ void main() {
 
 export interface StoryRenderOutput {
   beautyCanvas: HTMLCanvasElement;
-  gbufferCanvas: HTMLCanvasElement;
+  gbufferCanvas: HTMLCanvasElement | null;
 }
 
 export class ThreeStoryRenderer {
@@ -52,6 +53,8 @@ export class ThreeStoryRenderer {
 
   private renderer: THREE.WebGLRenderer;
   private scene: THREE.Scene;
+  private filigreeScene: THREE.Scene;
+  private filigreeStage: FiligreeArtworkStage;
   private camera: THREE.PerspectiveCamera;
 
   private hero: ArticulatedFigure;
@@ -93,6 +96,11 @@ export class ThreeStoryRenderer {
     this.scene.background = new THREE.Color(0x000000);
     this.fog = new THREE.FogExp2(0x000000, 0.042);
     this.scene.fog = this.fog;
+
+    this.filigreeScene = new THREE.Scene();
+    this.filigreeScene.background = new THREE.Color(0x000000);
+    this.filigreeStage = new FiligreeArtworkStage();
+    this.filigreeScene.add(this.filigreeStage.getGroup());
 
     this.camera = new THREE.PerspectiveCamera(44, 16 / 9, 0.1, 80);
 
@@ -333,9 +341,56 @@ export class ThreeStoryRenderer {
     };
   }
 
+  public renderFiligreeFrame(
+    width: number,
+    height: number,
+    artworkId: FiligreeArtworkId,
+    time: number,
+    progress01: number,
+    frame: AudioFrame,
+    speed: number,
+  ): StoryRenderOutput {
+    if (this.disposed) {
+      return { beautyCanvas: this.canvas, gbufferCanvas: null };
+    }
+    const rw = Math.max(320, Math.min(960, Math.round(width * 0.72)));
+    const rh = Math.max(200, Math.min(960, Math.round(height * 0.72)));
+    if (this.canvas.width !== rw || this.canvas.height !== rh) {
+      this.canvas.width = rw;
+      this.canvas.height = rh;
+    }
+    const dom = this.renderer.domElement;
+    if (dom.width !== rw || dom.height !== rh) {
+      this.renderer.setSize(rw, rh, false);
+    }
+
+    const aspect = rw / Math.max(1, rh);
+    this.camera.fov = 44;
+    this.camera.aspect = aspect;
+    this.camera.updateProjectionMatrix();
+
+    this.filigreeStage.updateFrame(
+      artworkId,
+      this.camera,
+      aspect,
+      time,
+      progress01,
+      frame,
+      speed,
+    );
+    this.renderer.render(this.filigreeScene, this.camera);
+    this.beautyCtx.drawImage(dom, 0, 0, rw, rh);
+
+    return {
+      beautyCanvas: this.canvas,
+      gbufferCanvas: null,
+    };
+  }
+
   public dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.filigreeStage.dispose();
     this.hero.dispose();
     this.companion.dispose();
     this.environments.dispose();

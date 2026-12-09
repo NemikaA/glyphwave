@@ -12,7 +12,7 @@
           <span class="brand-glyph" aria-hidden="true">▓</span>
           <div class="brand-text">
             <span class="brand-name">GLYPHWAVE</span>
-            <span class="brand-sub">G-BUFFER EDGE + 6D SHAPE + HYSTERESIS ENGINE</span>
+            <span class="brand-sub">TRUE-COLOR FILIGREE · G-BUFFER STORY ENGINE</span>
           </div>
         </div>
 
@@ -46,7 +46,7 @@
       <main class="workspace">
         <section class="stage-column">
           <div class="stage-wrapper" id="stage-wrapper">
-            <div class="stage-frame ratio-16-9" id="stage-frame">
+            <div class="stage-frame ratio-4-5" id="stage-frame">
               <canvas id="ascii-canvas"></canvas>
 
               <div class="stage-overlay-hud" id="stage-hud">
@@ -146,7 +146,10 @@
           <div class="panel-group">
             <h3>Engine Mode</h3>
             <div class="segmented compact" id="engine-mode-segmented">
-              <button type="button" class="seg-btn active" data-engine="story">
+              <button type="button" class="seg-btn active" data-engine="filigree">
+                Filigree Art
+              </button>
+              <button type="button" class="seg-btn" data-engine="story">
                 Story Cinema
               </button>
               <button type="button" class="seg-btn" data-engine="media">
@@ -158,8 +161,39 @@
             </div>
           </div>
 
+          <!-- True-Color Filigree Controls -->
+          <div class="panel-group" id="filigree-panel">
+            <h3>Filigree Sculpture</h3>
+            <div class="filigree-grid" id="filigree-grid"></div>
+
+            <label class="text-field">
+              <span class="control-label">Subject / Story Prompt</span>
+              <div class="prompt-row">
+                <input
+                  type="text"
+                  id="filigree-prompt-input"
+                  class="text-input"
+                  placeholder="e.g., velvet rose, jellyfish, icarus, eiffel fireworks"
+                />
+                <button type="button" id="btn-apply-filigree" class="btn-mini">
+                  Apply
+                </button>
+              </div>
+            </label>
+
+            <label class="text-field">
+              <span class="control-label">Optional Lyrics (auto-captions on paste)</span>
+              <textarea
+                id="filigree-lyrics-input"
+                class="textarea-input"
+                rows="2"
+                placeholder="Paste lyrics to overlay timed captions..."
+              ></textarea>
+            </label>
+          </div>
+
           <!-- Story Cinema Controls -->
-          <div class="panel-group" id="story-panel">
+          <div class="panel-group" id="story-panel" hidden>
             <h3>Story Director</h3>
 
             <div class="preset-grid" id="story-preset-grid"></div>
@@ -207,7 +241,7 @@
 
             <label class="toggle-row">
               <span>Show Story / Lyric Subtitles</span>
-              <input type="checkbox" id="toggle-subtitles" checked />
+              <input type="checkbox" id="toggle-subtitles" />
             </label>
           </div>
 
@@ -307,7 +341,8 @@
             <div class="control-row">
               <span class="control-label">Format</span>
               <div class="segmented compact" id="ratio-segmented">
-                <button type="button" class="seg-btn active" data-ratio="16:9">16:9 Cinema</button>
+                <button type="button" class="seg-btn" data-ratio="16:9">16:9</button>
+                <button type="button" class="seg-btn active" data-ratio="4:5">4:5 IG</button>
                 <button type="button" class="seg-btn" data-ratio="1:1">1:1</button>
                 <button type="button" class="seg-btn" data-ratio="9:16">9:16 Reel</button>
               </div>
@@ -329,41 +364,41 @@
             <label class="slider-row">
               <div class="slider-head">
                 <span>Dual-Tone Cell Fit</span>
-                <span id="val-dualtone" class="slider-val">35%</span>
+                <span id="val-dualtone" class="slider-val">0%</span>
               </div>
-              <input type="range" id="slider-dualtone" min="0" max="1" step="0.05" value="0.35" />
+              <input type="range" id="slider-dualtone" min="0" max="1" step="0.05" value="0" />
             </label>
 
             <label class="slider-row">
               <div class="slider-head">
                 <span>Grid Density</span>
-                <span id="val-density" class="slider-val">96 cols</span>
+                <span id="val-density" class="slider-val">148 cols</span>
               </div>
-              <input type="range" id="slider-density" min="48" max="150" step="2" value="96" />
+              <input type="range" id="slider-density" min="60" max="220" step="2" value="148" />
             </label>
 
             <label class="slider-row">
               <div class="slider-head">
                 <span>Ink Contrast</span>
-                <span id="val-contrast" class="slider-val">2.15×</span>
+                <span id="val-contrast" class="slider-val">1.45×</span>
               </div>
-              <input type="range" id="slider-contrast" min="1.0" max="3.2" step="0.05" value="2.15" />
+              <input type="range" id="slider-contrast" min="1.0" max="3.2" step="0.05" value="1.45" />
             </label>
 
             <label class="slider-row">
               <div class="slider-head">
                 <span>Edge Strokes (/|\-)</span>
-                <span id="val-edge" class="slider-val">75%</span>
+                <span id="val-edge" class="slider-val">25%</span>
               </div>
-              <input type="range" id="slider-edge" min="0" max="1" step="0.05" value="0.75" />
+              <input type="range" id="slider-edge" min="0" max="1" step="0.05" value="0.25" />
             </label>
 
             <label class="slider-row">
               <div class="slider-head">
                 <span>Motion Trails</span>
-                <span id="val-trails" class="slider-val">32%</span>
+                <span id="val-trails" class="slider-val">22%</span>
               </div>
-              <input type="range" id="slider-trails" min="0" max="0.82" step="0.02" value="0.32" />
+              <input type="range" id="slider-trails" min="0" max="0.82" step="0.02" value="0.22" />
             </label>
 
             <label class="slider-row">
@@ -380,17 +415,17 @@
             <label class="slider-row">
               <div class="slider-head">
                 <span>Phosphor Bloom</span>
-                <span id="val-glow" class="slider-val">32%</span>
+                <span id="val-glow" class="slider-val">42%</span>
               </div>
-              <input type="range" id="slider-glow" min="0" max="1" step="0.05" value="0.32" />
+              <input type="range" id="slider-glow" min="0" max="1" step="0.05" value="0.42" />
             </label>
 
             <label class="slider-row">
               <div class="slider-head">
                 <span>35mm Grain</span>
-                <span id="val-grain" class="slider-val">12%</span>
+                <span id="val-grain" class="slider-val">0%</span>
               </div>
-              <input type="range" id="slider-grain" min="0" max="0.35" step="0.02" value="0.12" />
+              <input type="range" id="slider-grain" min="0" max="0.35" step="0.02" value="0" />
             </label>
 
             <label class="toggle-row">
@@ -403,7 +438,7 @@
             </label>
             <label class="toggle-row">
               <span>Editorial Frame &amp; Title</span>
-              <input type="checkbox" id="toggle-hud" checked />
+              <input type="checkbox" id="toggle-hud" />
             </label>
           </div>
         </aside>

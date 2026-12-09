@@ -1,6 +1,7 @@
 import { sampleTrackAt } from '../audio/analyzer.ts';
 import type { AnalyzedTrack, MoodProfile, SectionType } from '../audio/types.ts';
 import type { MediaSourceController } from '../cinema/mediaEngine.ts';
+import { FILIGREE_ARTWORKS, type FiligreeArtworkId } from '../cinema/filigreeArtworks.ts';
 import type { ThreeStoryRenderer } from '../cinema/storyRenderer.ts';
 import type { StoryAct, StoryPresetId, StoryScript } from '../cinema/types.ts';
 import { CINEMA_SCENES, type CinemaSceneId } from '../engine/shaders/scenes.ts';
@@ -24,10 +25,11 @@ export interface SceneCue {
   transitionDuration: number;
 }
 
-export type AspectRatioId = '16:9' | '1:1' | '9:16';
+export type AspectRatioId = '16:9' | '4:5' | '1:1' | '9:16';
 
 export interface StudioVisualConfig {
-  engineMode: 'story' | 'media' | 'abstract';
+  engineMode: 'filigree' | 'story' | 'media' | 'abstract';
+  filigreeId: FiligreeArtworkId;
   storyPreset: StoryPresetId;
   storyPrompt: string;
   lyricsText: string;
@@ -180,15 +182,17 @@ export function computeGridDimensions(
   width?: number,
   height?: number,
 ): { cols: number; rows: number } {
-  const cols = Math.max(40, Math.min(180, Math.round(densityCols)));
+  const cols = Math.max(40, Math.min(220, Math.round(densityCols)));
   const frameRatio =
     width && height && width > 0
       ? height / width
       : aspectRatio === '16:9'
         ? 9 / 16
-        : aspectRatio === '1:1'
-          ? 1
-          : 16 / 9;
+        : aspectRatio === '4:5'
+          ? 5 / 4
+          : aspectRatio === '1:1'
+            ? 1
+            : 16 / 9;
   const rows = Math.max(20, Math.round(cols * frameRatio * 0.6));
   return { cols, rows };
 }
@@ -333,8 +337,68 @@ export class VideoFrameCompositor {
     );
 
     const frame = sampleTrackAt(track, time);
-    const sceneW = Math.max(200, Math.min(720, cols * 4));
-    const sceneH = Math.max(120, Math.min(720, rows * 6));
+    const sceneW = Math.max(200, Math.min(960, cols * 4));
+    const sceneH = Math.max(120, Math.min(960, rows * 6));
+
+    // Mode 0: True-Color Filigree Artwork Engine (@heidi.ascii / @dwcminh.ascii aesthetic)
+    if (config.engineMode === 'filigree' && storyRenderer) {
+      const progress01 = time / Math.max(0.01, track.duration);
+      const filigreeOut = storyRenderer.renderFiligreeFrame(
+        sceneW,
+        sceneH,
+        config.filigreeId,
+        time,
+        progress01,
+        frame,
+        config.speed,
+      );
+
+      engine.renderFromExternalCanvas({
+        width,
+        height,
+        cols,
+        rows,
+        time,
+        frame,
+        sourceCanvasA: filigreeOut.beautyCanvas,
+        gbufferCanvas: filigreeOut.gbufferCanvas,
+        themeId: config.themeId,
+        charsetId: config.charsetId,
+        asciiMode: config.asciiMode,
+        layerStyle: config.layerStyle,
+        stability: config.stability,
+        dualTone: config.dualTone,
+        contrast: config.contrast,
+        edgeDetail: config.edgeDetail,
+        trails: config.trails,
+        glow: config.glow,
+        grain: config.grain,
+        scanlines: config.scanlines,
+        glitch: config.glitch,
+      });
+
+      const meta = FILIGREE_ARTWORKS[config.filigreeId];
+      const subtitle = config.showSubtitles
+        ? this.getActiveSubtitle(storyScript, null, time)
+        : null;
+
+      engine.drawCompositeTo2D(targetCtx, width, height, {
+        showHud: config.showHud,
+        themeId: config.themeId,
+        trackName: track.name,
+        bpm: track.bpm,
+        mood: track.mood,
+        sceneName: meta.name,
+        progress01,
+        subtitle,
+      });
+
+      return {
+        activeId: 0,
+        label: meta.name,
+        sectionTag: 'FILIGREE',
+      };
+    }
 
     // Mode 1: 3D Narrative Story Cinema (with G-Buffer Depth/Normal Layering!)
     if (config.engineMode === 'story' && storyRenderer && storyScript) {

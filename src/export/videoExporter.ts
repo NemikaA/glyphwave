@@ -45,7 +45,10 @@ export function getExportDimensions(
 
   let width = longSide;
   let height = shortSide;
-  if (aspectRatio === '1:1') {
+  if (aspectRatio === '4:5') {
+    width = shortSide;
+    height = resolution === '1080p' ? 1350 : 900;
+  } else if (aspectRatio === '1:1') {
     width = shortSide;
     height = shortSide;
   } else if (aspectRatio === '9:16') {
@@ -230,7 +233,9 @@ async function exportMp4Offline(
 
   const engine = new WebGLAsciiEngine();
   const storyRenderer =
-    visualConfig.engineMode === 'story' ? new ThreeStoryRenderer() : null;
+    visualConfig.engineMode === 'story' || visualConfig.engineMode === 'filigree'
+      ? new ThreeStoryRenderer()
+      : null;
   let exportCustomModel: LoadedCustomModel | null = null;
 
   try {
@@ -422,7 +427,9 @@ async function exportWebmLive(
   const ctx = canvas.getContext('2d', { alpha: false })!;
   const engine = new WebGLAsciiEngine();
   const storyRenderer =
-    visualConfig.engineMode === 'story' ? new ThreeStoryRenderer() : null;
+    visualConfig.engineMode === 'story' || visualConfig.engineMode === 'filigree'
+      ? new ThreeStoryRenderer()
+      : null;
   let exportCustomModel: LoadedCustomModel | null = null;
   if (storyRenderer && customHeroFile) {
     exportCustomModel = await loadCustom3DModel(customHeroFile);

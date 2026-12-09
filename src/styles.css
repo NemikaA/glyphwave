@@ -262,6 +262,14 @@ body {
   max-width: 1060px;
 }
 
+.stage-frame.ratio-4-5 {
+  aspect-ratio: 4 / 5;
+  max-height: 64vh;
+  width: auto;
+  min-width: 310px;
+  background: #000000;
+}
+
 .stage-frame.ratio-1-1 {
   aspect-ratio: 1 / 1;
   max-width: 560px;
@@ -289,6 +297,7 @@ body {
   pointer-events: none;
 }
 
+.stage-frame.ratio-4-5 .stage-overlay-hud,
 .stage-frame.ratio-9-16 .stage-overlay-hud {
   display: none;
 }
@@ -593,6 +602,53 @@ body {
   display: grid;
   grid-template-columns: 1fr;
   gap: 5px;
+}
+
+.filigree-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 6px;
+}
+
+.filigree-chip {
+  appearance: none;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  color: var(--text-main);
+  cursor: pointer;
+  text-align: left;
+}
+
+.filigree-chip:hover {
+  border-color: #465a85;
+}
+
+.filigree-chip.active {
+  border-color: var(--accent);
+  background: rgba(0, 245, 212, 0.12);
+}
+
+.filigree-chip strong {
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.filigree-dots {
+  display: flex;
+  gap: 4px;
+}
+
+.filigree-dots i {
+  display: block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
 }
 
 .preset-chip {

@@ -2,11 +2,13 @@ import { describe, expect, it } from 'vitest';
 import { analyzeAudioBuffer, sampleTrackAt } from '../audio/analyzer.ts';
 import { FFT_HALF, FFT_SIZE, fftReal } from '../audio/fft.ts';
 import { computeKenBurnsTransform } from '../cinema/mediaEngine.ts';
+import { inferFiligreeArtworkFromPrompt } from '../cinema/filigreeArtworks.ts';
 import {
   generateStoryScript,
   inferStoryPresetFromPrompt,
   parseLyrics,
 } from '../cinema/storyDirector.ts';
+import { getExportDimensions } from '../export/videoExporter.ts';
 import {
   MAX_RAMP_GLYPHS,
   computeShapeVectorsFromPixels,
@@ -233,5 +235,21 @@ describe('GlyphWave v4 Film-Grade ASCII Engine & Story Director', () => {
     const st = computeKenBurnsTransform('static', 0.5, 0.9);
     expect(st.scale).toBe(1);
     expect(st.panX).toBe(0);
+  });
+
+  it('inferFiligreeArtworkFromPrompt routes prompts to all 8 filigree sculptures', () => {
+    expect(inferFiligreeArtworkFromPrompt('Velvet crimson rose blooming')).toBe('rose');
+    expect(inferFiligreeArtworkFromPrompt('Glowing abyss jellyfish drifting')).toBe('jellyfish');
+    expect(inferFiligreeArtworkFromPrompt('Silk koi fish swimming in river ripples')).toBe('koi-silk');
+    expect(inferFiligreeArtworkFromPrompt('Beating heart of love and passion')).toBe('heart');
+    expect(inferFiligreeArtworkFromPrompt('Cosmic spiral galaxy and nebula stars')).toBe('galaxy');
+    expect(inferFiligreeArtworkFromPrompt('Eiffel tower skyline and midnight fireworks')).toBe('tower');
+    expect(inferFiligreeArtworkFromPrompt('Winner takes the crown at the summit')).toBe('winner-filigree');
+    expect(inferFiligreeArtworkFromPrompt('Icarus flying on wax wings near the sun')).toBe('icarus-filigree');
+  });
+
+  it('getExportDimensions returns exact 4:5 Instagram Portrait pixel sizes', () => {
+    expect(getExportDimensions('4:5', '720p')).toEqual({ width: 720, height: 900 });
+    expect(getExportDimensions('4:5', '1080p')).toEqual({ width: 1080, height: 1350 });
   });
 });

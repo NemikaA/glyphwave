@@ -2,6 +2,11 @@ import { analyzeAudioBuffer } from './audio/analyzer.ts';
 import { createDemoTrack, type DemoTrackId } from './audio/demoTrack.ts';
 import type { AnalyzedTrack } from './audio/types.ts';
 import { loadCustom3DModel, type LoadedCustomModel } from './cinema/customAssetLoader.ts';
+import {
+  FILIGREE_ARTWORKS,
+  FILIGREE_ARTWORK_LIST,
+  inferFiligreeArtworkFromPrompt,
+} from './cinema/filigreeArtworks.ts';
 import { MediaSourceController, type KenBurnsMotion } from './cinema/mediaEngine.ts';
 import {
   STORY_PRESET_LIST,
@@ -78,6 +83,11 @@ const sbTitle = document.getElementById('sb-title') as HTMLElement;
 const storyboardTrack = document.getElementById('storyboard-track') as HTMLElement;
 
 const engineModeSegmented = document.getElementById('engine-mode-segmented') as HTMLElement;
+const filigreePanel = document.getElementById('filigree-panel') as HTMLElement;
+const filigreeGrid = document.getElementById('filigree-grid') as HTMLElement;
+const filigreePromptInput = document.getElementById('filigree-prompt-input') as HTMLInputElement;
+const btnApplyFiligree = document.getElementById('btn-apply-filigree') as HTMLButtonElement;
+const filigreeLyricsInput = document.getElementById('filigree-lyrics-input') as HTMLTextAreaElement;
 const storyPanel = document.getElementById('story-panel') as HTMLElement;
 const mediaPanel = document.getElementById('media-panel') as HTMLElement;
 const abstractPanel = document.getElementById('abstract-panel') as HTMLElement;
@@ -153,31 +163,32 @@ const mediaSource = new MediaSourceController();
 const compositor = new VideoFrameCompositor();
 
 const visualConfig: StudioVisualConfig = {
-  engineMode: 'story',
+  engineMode: 'filigree',
+  filigreeId: 'icarus-filigree',
   storyPreset: 'icarus',
   storyPrompt: '',
   lyricsText: '',
-  showSubtitles: true,
+  showSubtitles: false,
   mode: 'auto',
   lockedSceneId: 'chrome',
-  themeId: 'editorial-noir',
-  charsetId: 'editorial',
+  themeId: 'true-color',
+  charsetId: 'filigree',
   asciiMode: 'pro-edge-shape',
   layerStyle: 'anime-split',
   stability: 0.65,
-  dualTone: 0.35,
-  aspectRatio: '16:9',
-  densityCols: 96,
-  contrast: 2.15,
-  edgeDetail: 0.75,
-  trails: 0.32,
-  grain: 0.12,
+  dualTone: 0.0,
+  aspectRatio: '4:5',
+  densityCols: 148,
+  contrast: 1.45,
+  edgeDetail: 0.25,
+  trails: 0.22,
+  grain: 0.0,
   reactivity: 1.15,
   speed: 1.0,
-  glow: 0.32,
+  glow: 0.42,
   scanlines: false,
   glitch: false,
-  showHud: true,
+  showHud: false,
 };
 
 let audioCtx: AudioContext | null = null;
@@ -315,7 +326,30 @@ function syncStoryboardUI(): void {
     return;
   }
 
-  if (visualConfig.engineMode === 'story' && storyScript) {
+  if (visualConfig.engineMode === 'filigree') {
+    const meta = FILIGREE_ARTWORKS[visualConfig.filigreeId];
+    sbTitle.textContent = `FILIGREE SCULPTURE · ${meta.name.toUpperCase()}`;
+    if (storyScript) {
+      renderStoryActBlocks(
+        storyboardTrack,
+        storyScript.acts,
+        currentTrack.duration,
+        activeBlockId,
+        (t) => seekTo(t),
+        () => {
+          const curIdx = FILIGREE_ARTWORK_LIST.findIndex((a) => a.id === visualConfig.filigreeId);
+          const nextArt = FILIGREE_ARTWORK_LIST[(curIdx + 1) % FILIGREE_ARTWORK_LIST.length];
+          visualConfig.filigreeId = nextArt.id;
+          syncFiligreeChips();
+          engine.resetFeedback();
+          syncStoryboardUI();
+          renderPreviewOnce();
+        },
+      );
+    } else {
+      storyboardTrack.innerHTML = '';
+    }
+  } else if (visualConfig.engineMode === 'story' && storyScript) {
     sbTitle.textContent = `STORY ACTS · ${storyScript.title.toUpperCase()}`;
     renderStoryActBlocks(
       storyboardTrack,
@@ -371,14 +405,22 @@ function loadAnalyzedTrack(
 
   if (suggestedPreset) {
     visualConfig.storyPreset = suggestedPreset;
+    visualConfig.filigreeId =
+      suggestedPreset === 'winner-takes-all' ? 'winner-filigree' : 'icarus-filigree';
   } else if (visualConfig.storyPrompt.trim().length > 0 || visualConfig.lyricsText.trim().length > 0) {
     visualConfig.storyPreset = inferStoryPresetFromPrompt(
       visualConfig.storyPrompt,
       visualConfig.lyricsText,
       track.name,
     );
+    visualConfig.filigreeId = inferFiligreeArtworkFromPrompt(
+      visualConfig.storyPrompt,
+      visualConfig.lyricsText,
+      track.name,
+    );
   } else {
     visualConfig.storyPreset = inferStoryPresetFromPrompt('', '', track.name);
+    visualConfig.filigreeId = inferFiligreeArtworkFromPrompt('', '', track.name);
   }
 
   cues = generateStoryboard(track, track.seed);
@@ -388,7 +430,7 @@ function loadAnalyzedTrack(
     lyricsText: visualConfig.lyricsText,
   });
   activeBlockId =
-    visualConfig.engineMode === 'story'
+    visualConfig.engineMode === 'story' || visualConfig.engineMode === 'filigree'
       ? storyScript.acts[0]?.id ?? 0
       : cues[0]?.id ?? 0;
 
@@ -399,6 +441,7 @@ function loadAnalyzedTrack(
   pillDot.classList.add('active');
   trackStatusText.textContent = `${track.name} · ${formatTimecode(track.duration)} · ${track.bpm} BPM · ${track.mood.toUpperCase()}`;
 
+  syncFiligreeChips();
   syncPresetChips();
   syncStoryboardUI();
   renderPreviewOnce();
@@ -434,8 +477,11 @@ function handleLoadDemo(demoId: DemoTrackId): void {
 
   visualConfig.storyPrompt = '';
   storyPromptInput.value = '';
+  filigreePromptInput.value = '';
   visualConfig.lyricsText = '';
   lyricsInput.value = '';
+  filigreeLyricsInput.value = '';
+  visualConfig.filigreeId = isIcarus ? 'icarus-filigree' : 'winner-filigree';
 
   trackStatusText.textContent = `Synthesizing ${label}...`;
   const buffer = createDemoTrack(ctx, demoId);
@@ -507,6 +553,13 @@ function animationLoop(): void {
   requestAnimationFrame(animationLoop);
 }
 
+function syncFiligreeChips(): void {
+  filigreeGrid.querySelectorAll('.filigree-chip').forEach((el) => {
+    const id = (el as HTMLElement).dataset.filigree;
+    el.classList.toggle('active', id === visualConfig.filigreeId);
+  });
+}
+
 function syncPresetChips(): void {
   storyPresetGrid.querySelectorAll('.preset-chip').forEach((el) => {
     const id = (el as HTMLElement).dataset.preset;
@@ -515,6 +568,38 @@ function syncPresetChips(): void {
 }
 
 function initSidebarControls(): void {
+  filigreeGrid.innerHTML = '';
+  for (const art of FILIGREE_ARTWORK_LIST) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = `filigree-chip${art.id === visualConfig.filigreeId ? ' active' : ''}`;
+    btn.dataset.filigree = art.id;
+    btn.title = art.tagline;
+
+    const dots = document.createElement('span');
+    dots.className = 'filigree-dots';
+    for (const hex of art.palette) {
+      const i = document.createElement('i');
+      i.style.background = hex;
+      dots.appendChild(i);
+    }
+
+    const title = document.createElement('strong');
+    title.textContent = art.name;
+
+    btn.append(dots, title);
+    btn.addEventListener('click', () => {
+      visualConfig.filigreeId = art.id;
+      visualConfig.engineMode = 'filigree';
+      syncFiligreeChips();
+      syncEngineModeUI();
+      engine.resetFeedback();
+      syncStoryboardUI();
+      renderPreviewOnce();
+    });
+    filigreeGrid.appendChild(btn);
+  }
+
   storyPresetGrid.innerHTML = '';
   for (const preset of STORY_PRESET_LIST) {
     const btn = document.createElement('button');
@@ -613,6 +698,7 @@ function syncEngineModeUI(): void {
       (b as HTMLElement).dataset.engine === visualConfig.engineMode,
     );
   });
+  filigreePanel.hidden = visualConfig.engineMode !== 'filigree';
   storyPanel.hidden = visualConfig.engineMode !== 'story';
   mediaPanel.hidden = visualConfig.engineMode !== 'media';
   abstractPanel.hidden = visualConfig.engineMode !== 'abstract';
@@ -713,7 +799,7 @@ stageWrapper.addEventListener('drop', (e) => {
 engineModeSegmented.addEventListener('click', (e) => {
   const btn = (e.target as HTMLElement).closest('.seg-btn') as HTMLElement | null;
   if (!btn?.dataset.engine) return;
-  visualConfig.engineMode = btn.dataset.engine as 'story' | 'media' | 'abstract';
+  visualConfig.engineMode = btn.dataset.engine as 'filigree' | 'story' | 'media' | 'abstract';
   syncEngineModeUI();
   engine.resetFeedback();
   syncStoryboardUI();
@@ -786,9 +872,51 @@ kenburnsSelect.addEventListener('change', () => {
   mediaSource.motion = kenburnsSelect.value as KenBurnsMotion;
 });
 
+function applyFiligreePrompt(): void {
+  const prompt = filigreePromptInput.value;
+  visualConfig.storyPrompt = prompt;
+  storyPromptInput.value = prompt;
+  visualConfig.lyricsText = filigreeLyricsInput.value;
+  lyricsInput.value = visualConfig.lyricsText;
+  visualConfig.filigreeId = inferFiligreeArtworkFromPrompt(
+    prompt,
+    visualConfig.lyricsText,
+    currentTrack?.name ?? '',
+  );
+  visualConfig.engineMode = 'filigree';
+  syncFiligreeChips();
+  syncEngineModeUI();
+  engine.resetFeedback();
+  if (currentTrack) {
+    rebuildStoryScript();
+    renderPreviewOnce();
+  }
+}
+
+btnApplyFiligree.addEventListener('click', applyFiligreePrompt);
+filigreePromptInput.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    applyFiligreePrompt();
+  }
+});
+filigreeLyricsInput.addEventListener('input', () => {
+  visualConfig.lyricsText = filigreeLyricsInput.value;
+  lyricsInput.value = visualConfig.lyricsText;
+  if (visualConfig.lyricsText.trim().length > 0 && !visualConfig.showSubtitles) {
+    visualConfig.showSubtitles = true;
+    toggleSubtitles.checked = true;
+  }
+  if (currentTrack) {
+    rebuildStoryScript();
+  }
+});
+
 function applyPromptAndLyrics(): void {
   visualConfig.storyPrompt = storyPromptInput.value;
+  filigreePromptInput.value = visualConfig.storyPrompt;
   visualConfig.lyricsText = lyricsInput.value;
+  filigreeLyricsInput.value = visualConfig.lyricsText;
   if (visualConfig.storyPrompt.trim().length > 0 || visualConfig.lyricsText.trim().length > 0) {
     visualConfig.storyPreset = 'custom';
   }
@@ -808,6 +936,11 @@ storyPromptInput.addEventListener('keydown', (e) => {
 });
 lyricsInput.addEventListener('input', () => {
   visualConfig.lyricsText = lyricsInput.value;
+  filigreeLyricsInput.value = visualConfig.lyricsText;
+  if (visualConfig.lyricsText.trim().length > 0 && !visualConfig.showSubtitles) {
+    visualConfig.showSubtitles = true;
+    toggleSubtitles.checked = true;
+  }
   if (currentTrack) {
     rebuildStoryScript();
   }
@@ -855,9 +988,15 @@ ratioSegmented.addEventListener('click', (e) => {
   ratioSegmented.querySelectorAll('.seg-btn').forEach((el) => {
     el.classList.toggle('active', (el as HTMLElement).dataset.ratio === ratio);
   });
-  stageFrame.classList.remove('ratio-16-9', 'ratio-1-1', 'ratio-9-16');
+  stageFrame.classList.remove('ratio-16-9', 'ratio-4-5', 'ratio-1-1', 'ratio-9-16');
   stageFrame.classList.add(
-    ratio === '16:9' ? 'ratio-16-9' : ratio === '1:1' ? 'ratio-1-1' : 'ratio-9-16',
+    ratio === '16:9'
+      ? 'ratio-16-9'
+      : ratio === '4:5'
+        ? 'ratio-4-5'
+        : ratio === '1:1'
+          ? 'ratio-1-1'
+          : 'ratio-9-16',
   );
   engine.resetFeedback();
 });
